@@ -1,0 +1,12 @@
+# build output
+/web-terminal
+/bin/
+# node / e2e
+node_modules/
+test-results/
+playwright-report/
+# local data / secrets
+*.log
+.env
+*.pem
+*.key

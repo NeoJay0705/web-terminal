@@ -1,0 +1,339 @@
+package server
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/creack/pty"
+
+	"web-terminal/internal/auth"
+)
+
+const (
+	wsReadLimit = 64 << 10 // 64 KiB
+
+	wsStatusUnauthorized websocket.StatusCode = 4401
+	wsStatusSessionEnded websocket.StatusCode = 4404
+
+	wsDefaultCols = 80
+	wsDefaultRows = 24
+	wsMinDim      = 1
+	wsMaxDim      = 1000
+
+	wsMinWheel = 1
+	wsMaxWheel = 10
+
+	procExitTimeout = 3 * time.Second
+)
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) incAttach(session, tokenHash string) {
+	s.attachMu.Lock()
+	s.attached[attachKey{session: session, tokenHash: tokenHash}]++
+	s.attachMu.Unlock()
+}
+
+func (s *Server) decAttach(session, tokenHash string) {
+	k := attachKey{session: session, tokenHash: tokenHash}
+	s.attachMu.Lock()
+	if n := s.attached[k]; n <= 1 {
+		delete(s.attached, k)
+	} else {
+		s.attached[k] = n - 1
+	}
+	s.attachMu.Unlock()
+}
+
+func (s *Server) attachedCount(session, tokenHash string) int {
+	s.attachMu.Lock()
+	n := s.attached[attachKey{session: session, tokenHash: tokenHash}]
+	s.attachMu.Unlock()
+	return n
+}
+
+func parseDim(raw string, def int) uint16 {
+	if raw == "" {
+		return uint16(def)
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return uint16(def)
+	}
+	return clampDim(n)
+}
+
+func clampDim(n int) uint16 {
+	if n < wsMinDim {
+		return wsMinDim
+	}
+	if n > wsMaxDim {
+		return wsMaxDim
+	}
+	return uint16(n)
+}
+
+type wsControl struct {
+	Type string          `json:"t"`
+	Cols *int            `json:"cols"`
+	Rows *int            `json:"rows"`
+	Dir  string          `json:"dir"`
+	N    json.RawMessage `json:"n"`
+}
+
+func parseWheel(dir string, rawN json.RawMessage) (up bool, n int, ok bool) {
+	switch dir {
+	case "up":
+		up = true
+	case "down":
+		up = false
+	default:
+		return false, 0, false
+	}
+	raw := strings.TrimSpace(string(rawN))
+	if raw == "" {
+		return false, 0, false
+	}
+	val, err := strconv.Atoi(raw)
+	if err != nil || val < wsMinWheel || val > wsMaxWheel {
+		return false, 0, false
+	}
+	return up, val, true
+}
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	sessionName := q.Get("session")
+
+	exists, err := s.tmux.Exists(sessionName)
+	if err != nil {
+		s.logf("ws check session %q: %v", sessionName, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if !exists {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+
+	cols := parseDim(q.Get("cols"), wsDefaultCols)
+	rows := parseDim(q.Get("rows"), wsDefaultRows)
+
+	// Keep coder/websocket default origin verification (our middleware already ran).
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	conn.SetReadLimit(wsReadLimit)
+
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
+
+	token := auth.TokenFromRequest(r)
+	tokenHash := hashToken(token)
+
+	// Track attachment before starting tmux and decrement only after tmux is
+	// reaped, avoiding transient over-counting in GET /api/sessions.
+	s.incAttach(sessionName, tokenHash)
+	defer s.decAttach(sessionName, tokenHash)
+
+	cmd := s.tmux.AttachCmd(sessionName)
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
+	if err != nil {
+		s.logf("ws pty start %q: %v", sessionName, err)
+		_ = conn.Close(websocket.StatusInternalError, "pty start failed")
+		return
+	}
+
+	procExited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(procExited)
+	}()
+
+	var closePTYOnce sync.Once
+	closePTY := func() {
+		closePTYOnce.Do(func() {
+			_ = ptmx.Close()
+		})
+	}
+
+	var reapOnce sync.Once
+	reapProc := func() {
+		reapOnce.Do(func() {
+			closePTY()
+			select {
+			case <-procExited:
+				return
+			default:
+			}
+			// creack/pty opens /dev/ptmx in blocking mode on Linux, so
+			// ptmx.Close() may wait for a blocked Read() before closing the
+			// underlying fd. Sending SIGHUP delivers the same hangup signal to
+			// tmux so it detaches cleanly (keeping the session) and closes the
+			// slave side immediately.
+			if cmd.Process != nil {
+				_ = cmd.Process.Signal(syscall.SIGHUP)
+			}
+			select {
+			case <-procExited:
+			case <-time.After(procExitTimeout):
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				<-procExited
+			}
+		})
+	}
+
+	ioCtx := s.baseCtx
+
+	// PTY -> WebSocket binary frames (blocking writes provide natural backpressure).
+	ptyReadDone := make(chan struct{})
+	go func() {
+		defer close(ptyReadDone)
+		buf := make([]byte, 32*1024)
+		for {
+			n, rerr := ptmx.Read(buf)
+			if n > 0 {
+				if werr := conn.Write(ioCtx, websocket.MessageBinary, buf[:n]); werr != nil {
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	// Server-side idle timeout: close normally if no message of any kind arrives.
+	idleTimeout := s.idleTimeout
+	var timerMu sync.Mutex
+	timerStopped := false
+	idleTimer := time.AfterFunc(idleTimeout, func() {
+		_ = conn.Close(websocket.StatusNormalClosure, "idle timeout")
+	})
+	resetIdle := func() {
+		timerMu.Lock()
+		if !timerStopped {
+			idleTimer.Reset(idleTimeout)
+		}
+		timerMu.Unlock()
+	}
+	stopIdle := func() {
+		timerMu.Lock()
+		timerStopped = true
+		idleTimer.Stop()
+		timerMu.Unlock()
+	}
+
+	// WebSocket -> PTY binary data + JSON text control messages.
+	wsReadDone := make(chan struct{})
+	go func() {
+		defer close(wsReadDone)
+		for {
+			msgType, data, rerr := conn.Read(ioCtx)
+			if rerr != nil {
+				return
+			}
+			resetIdle()
+
+			switch msgType {
+			case websocket.MessageBinary:
+				if len(data) > 0 {
+					// If PTY write fails because tmux exited, let procExited
+					// send the proper 4404/1000 close status.
+					_, _ = ptmx.Write(data)
+				}
+			case websocket.MessageText:
+				var ctrl wsControl
+				if err := json.Unmarshal(data, &ctrl); err != nil {
+					continue // ignore malformed control
+				}
+				switch ctrl.Type {
+				case "resize":
+					if ctrl.Cols != nil && ctrl.Rows != nil {
+						_ = pty.Setsize(ptmx, &pty.Winsize{
+							Cols: clampDim(*ctrl.Cols),
+							Rows: clampDim(*ctrl.Rows),
+						})
+					}
+				case "ping":
+					if !s.auth.Valid(token) {
+						stopIdle()
+						_ = conn.Close(wsStatusUnauthorized, "unauthorized")
+						return
+					}
+					if werr := conn.Write(ioCtx, websocket.MessageText, []byte(`{"t":"pong"}`)); werr != nil {
+						return
+					}
+				case "wheel":
+					if up, n, ok := parseWheel(ctrl.Dir, ctrl.N); ok {
+						_ = s.tmux.Wheel(sessionName, up, n)
+					}
+				default:
+					// ignore unknown control
+				}
+			}
+		}
+	}()
+
+	defer func() {
+		stopIdle()
+		_ = conn.CloseNow()
+		reapProc()
+		<-ptyReadDone
+		<-wsReadDone
+	}()
+
+	authCheckInterval := s.authCheckInterval
+	if authCheckInterval <= 0 {
+		authCheckInterval = DefaultWSAuthCheckInterval
+	}
+	authTicker := time.NewTicker(authCheckInterval)
+	defer authTicker.Stop()
+
+	for {
+		select {
+		case <-wsReadDone:
+			// Client disconnected, ping failed auth (4401), or idle timeout fired (1000).
+			return
+		case <-procExited:
+			stopIdle()
+			// Drain any final PTY output before sending the WebSocket close frame.
+			select {
+			case <-ptyReadDone:
+			case <-time.After(500 * time.Millisecond):
+				closePTY()
+			}
+			stillExists, err := s.tmux.Exists(sessionName)
+			if err == nil && !stillExists {
+				_ = conn.Close(wsStatusSessionEnded, "session ended")
+			} else {
+				_ = conn.Close(websocket.StatusNormalClosure, "")
+			}
+			return
+		case <-authTicker.C:
+			if !s.auth.Valid(token) {
+				stopIdle()
+				_ = conn.Close(wsStatusUnauthorized, "unauthorized")
+				return
+			}
+		case <-ioCtx.Done():
+			stopIdle()
+			_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+			return
+		}
+	}
+}

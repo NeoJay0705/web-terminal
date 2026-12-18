@@ -1,0 +1,455 @@
+// V9 + V9b: real server binary + real Chromium (design §5.2, §8.3).
+import { test, expect } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+
+const URL_ = () => process.env.WT_E2E_URL;
+const PASSWORD = () => process.env.WT_E2E_PASSWORD;
+const SOCK = () => process.env.WT_E2E_TMUX_SOCKET;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// tmux on OUR test socket only, with the private TMUX_TMPDIR.
+function tmux(...args) {
+  const env = { ...process.env, TMUX_TMPDIR: process.env.WT_E2E_TMUX_TMPDIR };
+  delete env.TMUX;
+  delete env.TMUX_PANE;
+  return execFileSync('tmux', ['-L', SOCK(), ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+function tmuxSessions() {
+  try {
+    return tmux('list-sessions', '-F', '#{session_name}').split('\n').filter(Boolean);
+  } catch {
+    return []; // no server running
+  }
+}
+
+// Text of the xterm DOM rows (one entry per terminal row).
+const rowsOf = (page) => page.evaluate(() =>
+  [...document.querySelectorAll('#term .xterm-rows > div')].map((r) => r.textContent.replace(/\u00a0/g, ' ').trimEnd()));
+// Text of the row holding the cursor (the shell input line; the tmux status bar is not it).
+const cursorRow = (page) => page.evaluate(() => {
+  const c = document.querySelector('#term .xterm-rows .xterm-cursor');
+  return c && c.parentElement ? c.parentElement.textContent.replace(/\u00a0/g, ' ').trimEnd() : '';
+});
+const expectRow = (page, text) => expect.poll(async () => (await rowsOf(page)).includes(text), { message: `terminal row ${JSON.stringify(text)}` }).toBe(true);
+// Rows appearing strictly after the last occurrence of a marker row.
+const rowsAfter = async (page, marker) => {
+  const r = await rowsOf(page);
+  const i = r.lastIndexOf(marker);
+  return i >= 0 ? r.slice(i + 1) : [];
+};
+
+async function termCenter(page) {
+  const box = await page.locator('#term').boundingBox();
+  expect(box, '#term bounding box').not.toBeNull();
+  return { box, x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+}
+
+async function touchSwipe(cdp, x, y0, y1, steps = 8) {
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: [{ x, y: y0, id: 1 }],
+  });
+  for (let i = 1; i <= steps; i++) {
+    const y = Math.round(y0 + ((y1 - y0) * i) / steps);
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [{ x, y, id: 1 }],
+    });
+    await sleep(15);
+  }
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchEnd',
+    touchPoints: [],
+  });
+}
+
+async function touchTap(cdp, x, y) {
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: [{ x, y, id: 1 }],
+  });
+  await sleep(20);
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchEnd',
+    touchPoints: [],
+  });
+}
+
+function watch(page) {
+  const bad = [];
+  page.on('pageerror', (e) => bad.push(`pageerror: ${e.message}`));
+  page.on('console', (m) => {
+    if (m.type() !== 'error') return;
+    const t = m.text();
+    if (/Failed to load resource: the server responded with a status of (401|429)/.test(t)) return; // expected
+    bad.push(`console.error: ${t}`);
+  });
+  return bad;
+}
+const CSP_HOOK = () => {
+  document.addEventListener('securitypolicyviolation', (e) => {
+    console.error(`CSPVIOLATION ${e.violatedDirective} ${e.blockedURI}`);
+  });
+};
+
+async function login(page, password) {
+  await page.locator('#pw').fill(password);
+  await page.locator('#loginBtn').click();
+}
+
+async function createSession(page, name) {
+  await page.locator('#emptyNew').click();
+  await expect(page.locator('#newModal')).toBeVisible();
+  await page.locator('#newName').fill(name);
+  await page.locator('#newOk').click();
+  await expect(page.locator('#sessName')).toHaveText(name);
+  // connected: status dot no longer in warn/err state, and the shell printed a prompt
+  await expect(page.locator('#dot')).not.toHaveClass(/warn|err/);
+  // the shell printed its prompt (cursor row non-empty; the tmux status bar does not count)
+  await expect.poll(async () => (await cursorRow(page)).trim() !== '', { message: 'shell prompt visible' }).toBe(true);
+  expect(tmuxSessions()).toContain(name);
+}
+
+test.describe.configure({ mode: 'serial' });
+
+test.afterAll(() => {
+  // belt and braces; global teardown also kills the server.
+  try { tmux('kill-server'); } catch { /* none running */ }
+});
+
+test('V9 + V9b desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  await context.addInitScript(CSP_HOOK);
+  const page = await context.newPage();
+  const bad = watch(page);
+
+  await test.step('a. login view; wrong password -> remaining attempts; correct -> main view', async () => {
+    await page.goto(URL_());
+    await expect(page.locator('#login')).toBeVisible();
+    await expect(page.locator('#app')).toBeHidden();
+    await login(page, `${PASSWORD()}-wrong`);
+    await expect(page.locator('#loginErr')).toContainText('剩餘 4 次');
+    await login(page, PASSWORD());
+    await expect(page.locator('#app')).toBeVisible();
+    await expect(page.locator('#login')).toBeHidden();
+  });
+
+  await test.step('b. badge is exactly PQ-TLS', async () => {
+    await expect(page.locator('#pq')).toHaveText('PQ-TLS');
+  });
+
+  await test.step('c. empty state; create session via UI -> terminal attaches', async () => {
+    await expect(page.locator('#empty')).toBeVisible();
+    await expect(page.locator('#emptyMsg')).toHaveText('目前沒有 session');
+    await expect(page.locator('#keys')).toBeHidden(); // key bar is touch-only
+    await createSession(page, 'e2e1');
+    await expect(page.locator('#empty')).toBeHidden();
+  });
+
+  await test.step('d. echo 測試 -> output line 測試', async () => {
+    await page.locator('#term').click();
+    await page.keyboard.type('echo 測試');
+    await page.keyboard.press('Enter');
+    await expectRow(page, '測試');
+  });
+
+  await test.step('e. Tab completion: ech<Tab> -> echo', async () => {
+    await page.keyboard.type('ech');
+    await expect.poll(async () => (await cursorRow(page)).endsWith('ech')).toBe(true);
+    await page.keyboard.press('Tab');
+    await expect.poll(async () => (await cursorRow(page)).trimEnd().endsWith('echo'), { message: 'cursor row ends with echo' }).toBe(true);
+    await page.keyboard.press('Control+u'); // clear the line
+  });
+
+  await test.step('f. Enter inside double quotes continues the line', async () => {
+    await page.keyboard.type('echo "a');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('b"');
+    await page.keyboard.press('Enter');
+    await expect.poll(async () => {
+      const r = await rowsOf(page);
+      const i = r.indexOf('a');
+      return i >= 0 && r[i + 1] === 'b';
+    }, { message: 'rows "a" then "b"' }).toBe(true);
+  });
+
+  await test.step('g. history view contains 測試 and earlier lines; close', async () => {
+    await page.locator('#historyBtn').click();
+    await expect(page.locator('#copyView')).toBeVisible();
+    await expect(page.locator('#copyText')).toContainText('測試');
+    await expect(page.locator('#copyText')).toContainText('echo 測試');
+    await page.locator('#copyDoneBtn').click();
+    await expect(page.locator('#copyView')).toBeHidden();
+  });
+
+  await test.step('D-wheel. wheel up/down sends SGR mouse sequences to mouse+SGR program', async () => {
+    await page.locator('#term').click();
+    await page.keyboard.type("stty -icanon -echo min 1 time 0; printf '\\033[?1000h\\033[?1006hMOUSE_READY\\n'; cat -v");
+    await page.keyboard.press('Enter');
+    await expectRow(page, 'MOUSE_READY');
+
+    const { x, y } = await termCenter(page);
+    await page.mouse.move(x, y);
+    await page.mouse.wheel(0, -120); // negative deltaY = up -> ESC[<64;
+    await expect.poll(async () => (await rowsAfter(page, 'MOUSE_READY')).some((r) => r.includes('^[[<64;')), {
+      message: 'wheel up delivered ^[[<64;',
+    }).toBe(true);
+
+    await page.mouse.wheel(0, 120); // positive deltaY = down -> ESC[<65;
+    await expect.poll(async () => (await rowsAfter(page, 'MOUSE_READY')).some((r) => r.includes('^[[<65;')), {
+      message: 'wheel down delivered ^[[<65;',
+    }).toBe(true);
+
+    await page.keyboard.press('Control+c');
+    await page.keyboard.type("stty sane; printf '\\033[?1000l\\033[?1006l'; echo MOUSE_DONE");
+    await page.keyboard.press('Enter');
+    await expectRow(page, 'MOUSE_DONE');
+  });
+
+  await test.step('D-shell-no-junk. plain bash prompt receives no characters on wheel up/down', async () => {
+    await expect.poll(async () => (await cursorRow(page)).trim() !== '', { message: 'prompt ready' }).toBe(true);
+    const before = await cursorRow(page);
+    const { x, y } = await termCenter(page);
+    await page.mouse.move(x, y);
+    await page.mouse.wheel(0, -120);
+    await sleep(100);
+    await page.mouse.wheel(0, 120);
+    await sleep(300);
+    expect(await cursorRow(page)).toBe(before);
+    // Verify the shell prompt has no hidden/buffered junk by running a clean echo
+    await page.keyboard.type('echo NOJUNK_OK');
+    await page.keyboard.press('Enter');
+    await expectRow(page, 'NOJUNK_OK');
+  });
+
+  await test.step('D-shift-enter. Shift+Enter sends \\n (no ^M); plain Enter shows b^M', async () => {
+    await page.locator('#term').click();
+    await page.keyboard.type('stty -icrnl; echo SE_READY; cat -v');
+    await page.keyboard.press('Enter');
+    await expectRow(page, 'SE_READY');
+
+    await page.keyboard.type('a');
+    await page.keyboard.press('Shift+Enter');
+    await expect.poll(async () => {
+      const after = await rowsAfter(page, 'SE_READY');
+      return after.includes('a') && !after.some((r) => r.includes('a^M'));
+    }, { message: 'exact "a" line without ^M after Shift+Enter' }).toBe(true);
+
+    await page.keyboard.type('b');
+    await page.keyboard.press('Enter');
+    await expect.poll(async () => (await rowsAfter(page, 'SE_READY')).some((r) => r.includes('b^M')), {
+      message: 'b^M shown after plain Enter',
+    }).toBe(true);
+
+    await page.keyboard.press('Control+c');
+    await page.keyboard.type('stty icrnl; echo SE_DONE');
+    await page.keyboard.press('Enter');
+    await expectRow(page, 'SE_DONE');
+  });
+
+  await test.step('h. external kill-session -> empty state within 10 s', async () => {
+    tmux('kill-session', '-t', '=e2e1');
+    await expect(page.locator('#empty')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('#emptyMsg')).toHaveText('目前沒有 session');
+    expect(tmuxSessions()).not.toContain('e2e1');
+  });
+
+  await test.step('i. create another, close via drawer + confirm -> empty state; gone in tmux', async () => {
+    await createSession(page, 'e2e2');
+    await page.locator('#menuBtn').click();
+    await expect(page.locator('#drawer')).toBeVisible();
+    await page.locator('#sessList .sess', { hasText: 'e2e2' }).getByRole('button', { name: '關閉' }).click();
+    await expect(page.locator('#closeModal')).toBeVisible();
+    await page.locator('#closeOk').click();
+    await expect(page.locator('#empty')).toBeVisible();
+    await expect(page.locator('#emptyMsg')).toHaveText('目前沒有 session');
+    expect(tmuxSessions()).not.toContain('e2e2');
+  });
+
+  await test.step('k. logout -> login view; reload -> still login view', async () => {
+    await page.locator('#menuBtn').click();
+    await page.locator('#logoutBtn').click();
+    await expect(page.locator('#login')).toBeVisible();
+    await expect(page.locator('#app')).toBeHidden();
+    await page.reload();
+    await expect(page.locator('#login')).toBeVisible();
+    await expect(page.locator('#app')).toBeHidden();
+  });
+
+  expect(bad, 'no console errors / CSP violations').toEqual([]);
+  await context.close();
+});
+
+test('V9 + V9b touch (isMobile + hasTouch): j0, j1, j3, j4, T-dom, T-compose-newline, T-swipe, T-tap', async ({ browser }) => {
+  const context = await browser.newContext({
+    viewport: { width: 412, height: 800 },
+    isMobile: true,
+    hasTouch: true,
+    deviceScaleFactor: 2.625,
+  });
+  await context.addInitScript(CSP_HOOK);
+  const page = await context.newPage();
+  const bad = watch(page);
+
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  const wsSent = [];
+  cdp.on('Network.webSocketFrameSent', ({ response }) => {
+    if (response && typeof response.payloadData === 'string') wsSent.push(response.payloadData);
+  });
+
+  await test.step('j0. login, create session, key bar + compose box visible', async () => {
+    await page.goto(URL_());
+    await login(page, PASSWORD());
+    await expect(page.locator('#app')).toBeVisible();
+    await expect(page.locator('#pq')).toHaveText('PQ-TLS');
+    await createSession(page, 'e2em1');
+    await expect(page.locator('#keys')).toBeVisible();
+    await expect(page.locator('#compose')).toBeVisible();
+    await expect(page.locator('#keys button')).toHaveCount(14);
+  });
+
+  await test.step('T-dom. #keys button count 14 and #copyScreenBtn absent', async () => {
+    await expect(page.locator('#keys button')).toHaveCount(14);
+    await expect(page.locator('#copyScreenBtn')).toHaveCount(0);
+  });
+
+  const compose = page.locator('#cin');
+  const sendBtn = page.locator('#sendBtn');
+  const clickSend = async () => { await sendBtn.click(); };
+
+  await test.step('j1. sleep 100 via compose (#sendBtn, no Enter), empty #sendBtn = Enter, ^C interrupts', async () => {
+    await compose.fill('sleep 100');
+    await clickSend();
+    await expect(compose).toHaveValue('');
+    // pasted, not executed yet: the cursor row holds the command
+    await expect.poll(async () => (await cursorRow(page)).endsWith('sleep 100')).toBe(true);
+    await clickSend(); // empty submit -> Enter
+    await expect.poll(async () => (await cursorRow(page)).endsWith('sleep 100'), { message: 'command started' }).toBe(false);
+    // interrupt sleep with the ^C key-bar button
+    await page.locator('#keys button[data-k="^C"]').tap();
+    await expect.poll(async () => (await rowsOf(page)).some((r) => r.includes('^C')), { message: 'shell echoed ^C' }).toBe(true);
+    // prompt is back: the shell accepts a new command (proves sleep was interrupted)
+    await compose.fill('echo back');
+    await clickSend();
+    await clickSend();
+    await expectRow(page, 'back');
+  });
+
+  await test.step('j3. compose 中文 text is pasted without Enter; empty #sendBtn sends Enter', async () => {
+    await compose.fill('echo 中文輸入');
+    await clickSend();
+    await expect(compose).toHaveValue('');
+    await expect.poll(async () => (await cursorRow(page)).endsWith('echo 中文輸入')).toBe(true);
+    expect((await rowsOf(page)).includes('中文輸入')).toBe(false);
+    await clickSend(); // empty -> Enter
+    await expectRow(page, '中文輸入');
+  });
+
+  await test.step('j4. key-bar Tab + ^C buttons reach the shell', async () => {
+    const beforeCtrlC = (await rowsOf(page)).filter((r) => r.includes('^C')).length;
+    await compose.fill('ech');
+    await clickSend();
+    await page.locator('#keys button[data-k="Tab"]').tap();
+    await expect.poll(async () => (await cursorRow(page)).trimEnd().endsWith('echo')).toBe(true);
+    await page.locator('#keys button[data-k="^C"]').tap();
+    await expect.poll(async () => (await rowsOf(page)).filter((r) => r.includes('^C')).length > beforeCtrlC).toBe(true);
+  });
+
+  await test.step('T-compose-newline. Enter inserts newline without sending; #sendBtn pastes unexecuted; empty #sendBtn executes', async () => {
+    await expect.poll(async () => (await cursorRow(page)).trim() !== '', { message: 'prompt ready' }).toBe(true);
+    await compose.click();
+    await page.keyboard.type('echo L1');
+    await expect(compose).toHaveValue('echo L1');
+    const rowsBefore = await rowsOf(page);
+    const curBefore = await cursorRow(page);
+
+    await compose.press('Enter');
+    await sleep(200);
+    await expect(compose).toHaveValue('echo L1\n');
+    expect(await rowsOf(page)).toEqual(rowsBefore);
+    expect(await cursorRow(page)).toEqual(curBefore);
+
+    await page.keyboard.type('echo L2');
+    await expect(compose).toHaveValue('echo L1\necho L2');
+
+    await clickSend();
+    await expect(compose).toHaveValue('');
+    await expect.poll(async () => {
+      const r = await rowsOf(page);
+      return r.some((l) => l.includes('echo L1')) && r.some((l) => l.includes('echo L2'));
+    }, { message: 'both lines pasted at prompt' }).toBe(true);
+    await sleep(200);
+    const r = await rowsOf(page);
+    expect(r.includes('L1'), 'L1 not executed yet').toBe(false);
+    expect(r.includes('L2'), 'L2 not executed yet').toBe(false);
+
+    await clickSend(); // empty -> Enter executes both
+    await expectRow(page, 'L1');
+    await expectRow(page, 'L2');
+  });
+
+  await test.step('T-swipe. CDP single-finger swipe on #term sends ^[[<64; (down=up) and ^[[<65; (up=down)', async () => {
+    await compose.fill("stty -icanon -echo min 1 time 0; printf '\\033[?1000h\\033[?1006hTMOUSE_READY\\n'; cat -v");
+    await clickSend();
+    await clickSend();
+    await expectRow(page, 'TMOUSE_READY');
+
+    const { box, x, y } = await termCenter(page);
+    const cellH = await page.evaluate(() => {
+      const scr = document.querySelector('#term .xterm-screen');
+      const rows = document.querySelectorAll('#term .xterm-rows > div').length;
+      return scr && rows > 0 ? scr.getBoundingClientRect().height / rows : 16;
+    });
+    const dist = Math.min(Math.floor(box.height * 0.35), Math.max(80, Math.ceil(cellH * 4)));
+    expect(dist).toBeGreaterThanOrEqual(cellH * 3);
+
+    const wsBeforeSwipe = wsSent.length;
+
+    // Finger down -> wheel up (^[[<64;)
+    await touchSwipe(cdp, x, Math.round(y - dist / 2), Math.round(y + dist / 2), 8);
+    await expect.poll(async () => (await rowsAfter(page, 'TMOUSE_READY')).some((r) => r.includes('^[[<64;')), {
+      message: 'downward swipe delivered ^[[<64;',
+    }).toBe(true);
+
+    // Finger up -> wheel down (^[[<65;)
+    await touchSwipe(cdp, x, Math.round(y + dist / 2), Math.round(y - dist / 2), 8);
+    await expect.poll(async () => (await rowsAfter(page, 'TMOUSE_READY')).some((r) => r.includes('^[[<65;')), {
+      message: 'upward swipe delivered ^[[<65;',
+    }).toBe(true);
+
+    expect(wsSent.slice(wsBeforeSwipe).some((f) => f.includes('"t":"wheel"')), 'CDP observed wheel frames during swipe').toBe(true);
+
+    // Exit program and restore terminal
+    await page.locator('#keys button[data-k="^C"]').tap();
+    await compose.fill("stty sane; printf '\\033[?1000l\\033[?1006l'; echo TMOUSE_DONE");
+    await clickSend();
+    await clickSend();
+    await expectRow(page, 'TMOUSE_DONE');
+  });
+
+  await test.step('T-tap. CDP tap on #term focuses xterm helper textarea and sends no wheel bytes', async () => {
+    await expect.poll(async () => (await cursorRow(page)).trim() !== '', { message: 'prompt ready' }).toBe(true);
+    await compose.focus();
+    expect(await page.evaluate(() => document.activeElement && document.activeElement.id)).toBe('cin');
+
+    const wsBefore = wsSent.length;
+    const curBefore = await cursorRow(page);
+    const { x, y } = await termCenter(page);
+
+    await touchTap(cdp, x, y);
+    await expect.poll(
+      () => page.evaluate(() => Boolean(document.activeElement && document.activeElement.matches('#term .xterm-helper-textarea'))),
+      { message: 'xterm helper textarea focused after tap' },
+    ).toBe(true);
+
+    await sleep(200);
+    const wheelSent = wsSent.slice(wsBefore).filter((f) => f.includes('"t":"wheel"'));
+    expect(wheelSent, 'no wheel frames on tap').toEqual([]);
+    expect(await cursorRow(page)).toBe(curBefore);
+  });
+
+  expect(bad, 'no console errors / CSP violations').toEqual([]);
+  await context.close();
+});

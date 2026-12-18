@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#1e1e1e">
+<title>web-terminal</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" type="image/png" href="icon.png">
+<link rel="stylesheet" href="vendor/xterm.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ================= LOGIN ================= -->
+<section id="login" class="hidden">
+  <form id="loginForm" class="card">
+    <h1>web-terminal</h1>
+    <div class="sub">請輸入網頁密碼（登入後此裝置記住 30 天）</div>
+    <div id="loginErr" class="err hidden"></div>
+    <input id="pw" type="password" placeholder="網頁密碼" autocomplete="current-password">
+    <button id="loginBtn" class="primary">登入</button>
+  </form>
+</section>
+
+<!-- ================= APP ================= -->
+<section id="app" class="hidden">
+  <header>
+    <button id="menuBtn" type="button" title="Sessions">☰</button>
+    <div class="title"><span id="dot" class="dot warn hidden"></span><span class="name" id="sessName">（無 session）</span><span class="pq" id="pq"></span></div>
+    <button id="historyBtn" type="button" title="歷史 / 選取複製">歷史</button>
+    <button id="fsBtn" type="button" title="全螢幕" class="hidden">⛶</button>
+  </header>
+  <div id="banner" class="hidden"></div>
+  <div id="notice" class="hidden"></div>
+
+  <div id="termWrap">
+    <div id="term"></div>
+    <div id="empty" class="hidden"><div id="emptyMsg">目前沒有 session</div>
+      <button id="emptyNew" type="button">＋ 開新 session</button>
+      <button id="emptyList" type="button" class="hidden">選擇 session</button></div>
+    <div id="copyView" class="hidden">
+      <div class="bar"><span>歷史（最多 10000 行）：可捲動、長按選取複製；不影響其他裝置</span>
+        <button id="copyDoneBtn" type="button">完成</button></div>
+      <pre id="copyText"></pre>
+    </div>
+  </div>
+
+  <div id="keys">
+    <button type="button" data-k="Esc">Esc</button>
+    <button type="button" data-k="Tab">Tab</button>
+    <button type="button" data-k="↑">↑</button>
+    <button type="button" data-k="↓">↓</button>
+    <button type="button" data-k="←">←</button>
+    <button type="button" data-k="→">→</button>
+    <button type="button" data-k="⏎" title="Enter">⏎</button>
+    <button type="button" data-k="^C">^C</button>
+    <button type="button" data-k="|">|</button>
+    <button type="button" data-k="~">~</button>
+    <button type="button" data-k="/">/</button>
+    <button type="button" data-k="-">-</button>
+    <button type="button" data-k="PgUp">PgUp</button>
+    <button type="button" data-k="PgDn">PgDn</button>
+  </div>
+  <form id="compose">
+    <textarea id="cin" placeholder="輸入框：Enter 換行；送出不含 Enter，空白送出 = Enter" rows="1"></textarea>
+    <button id="sendBtn" class="send">送出</button>
+  </form>
+</section>
+
+<!-- drawer -->
+<div id="scrim" class="hidden"></div>
+<aside id="drawer" class="hidden">
+  <h2>Sessions（tmux）</h2>
+  <div id="sessList"></div>
+  <div class="foot">
+    <button id="newBtn" type="button">＋ 開新</button>
+    <button id="logoutBtn" type="button">登出</button>
+  </div>
+</aside>
+
+<!-- new session modal -->
+<div id="newModal" class="modal hidden">
+  <form id="newForm" class="card">
+    <h1>開新 session</h1>
+    <input id="newName" placeholder="名稱（可留空，自動命名）" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <div id="newErr" class="err hidden"></div>
+    <div class="row"><button id="newCancel" type="button">取消</button>
+      <button id="newOk" class="primary" style="background:var(--accent);color:#000;border:0">建立</button></div>
+  </form>
+</div>
+
+<!-- close session modal -->
+<div id="closeModal" class="modal hidden">
+  <div class="card">
+    <h1 id="closeTitle"></h1>
+    <div class="sub">裡面正在執行的程式會被終止，無法復原。</div>
+    <div class="row"><button id="closeCancel" type="button">取消</button>
+      <button id="closeOk" type="button" class="danger">關閉</button></div>
+  </div>
+</div>
+
+<script type="module" src="app.mjs"></script>
+</body>
+</html>

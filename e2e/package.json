@@ -1,0 +1,13 @@
+{
+  "name": "web-terminal-e2e",
+  "private": true,
+  "version": "0.0.0",
+  "description": "V9 end-to-end test: real web-terminal binary + real Chromium",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.58.0"
+  }
+}

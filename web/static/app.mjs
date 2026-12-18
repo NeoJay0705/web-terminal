@@ -1,0 +1,556 @@
+import { Terminal } from './vendor/xterm.mjs';
+import { FitAddon } from './vendor/addon-fit.mjs';
+import { Unicode11Addon } from './vendor/addon-unicode11.mjs';
+import { api, isAuthError } from './api.mjs';
+import { Connection, backoffDelay } from './connection.mjs';
+import {
+  ScrollAccumulator, TouchScroller, feedWheel, keySequence, shiftEnterHandler, submitCompose,
+} from './input.mjs';
+
+const $ = (id) => document.getElementById(id);
+const NAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const LAST_KEY = 'wt.lastSession';
+const MSG_UNREACHABLE = '無法連線（網路中斷或安全檢查未通過）';
+
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
+const lsDel = (k) => { try { localStorage.removeItem(k); } catch { /* ignore */ } };
+
+const state = {
+  sessions: [],
+  current: null,
+  term: null,
+  fit: null,
+  closing: null,
+  bootAttempt: 0,
+  bootTimer: null,
+};
+
+/* ------------------------------------------------------------------ views */
+
+function showView(id) {
+  $('login').classList.toggle('hidden', id !== 'login');
+  $('app').classList.toggle('hidden', id !== 'app');
+  closeDrawer();
+  closeModal('newModal');
+  closeModal('closeModal');
+  if (id === 'app') scheduleFit();
+}
+
+function showLogin(msg) {
+  clearTimeout(state.bootTimer);
+  conn.detach();
+  wheelAcc.reset();
+  touchScroller.cancel(false);
+  state.current = null;
+  if (state.term) state.term.reset();
+  $('copyView').classList.add('hidden');
+  showView('login');
+  setLoginError(msg);
+  $('loginBtn').disabled = false;
+  $('pw').value = '';
+}
+
+function setLoginError(msg) {
+  $('loginErr').textContent = msg || '';
+  $('loginErr').classList.toggle('hidden', !msg);
+}
+
+let noticeTimer = null;
+function setNotice(msg) {
+  clearTimeout(noticeTimer);
+  $('notice').textContent = msg || '';
+  $('notice').classList.toggle('hidden', !msg);
+  if (msg) noticeTimer = setTimeout(() => setNotice(''), 6000);
+  scheduleFit();
+}
+
+function setHeaderSession(name) {
+  $('sessName').textContent = name || (state.sessions.length ? '（未選擇 session）' : '（無 session）');
+  $('dot').classList.toggle('hidden', !name);
+}
+
+function updateEmpty() {
+  const none = state.current === null;
+  const has = state.sessions.length > 0;
+  $('empty').classList.toggle('hidden', !none);
+  $('emptyMsg').textContent = has ? '尚未選擇 session' : '目前沒有 session';
+  $('emptyList').classList.toggle('hidden', !has);
+}
+
+/* --------------------------------------------------------------- terminal */
+
+function ensureTerm() {
+  if (state.term) return;
+  const term = new Terminal({
+    allowProposedApi: true,
+    cursorBlink: true,
+    scrollback: 0, // history is tmux's; the 「歷史」 view reads it from the server
+    fontSize: 13,
+    fontFamily: 'ui-monospace, "SF Mono", Menlo, "Noto Sans Mono CJK TC", monospace',
+    theme: { background: '#1e1e1e', foreground: '#d4d4d4' },
+  });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  term.loadAddon(new Unicode11Addon());
+  term.unicode.activeVersion = '11';
+  term.open($('term'));
+  // Shift+Enter -> \n once (keydown only); the whole keydown/keypress/keyup combo is hidden from xterm.
+  term.attachCustomKeyEventHandler((e) => shiftEnterHandler(e, (d) => conn.send(d)));
+  // xterm never handles the wheel itself; it is forwarded to the program (server decides if it applies).
+  term.attachCustomWheelEventHandler((e) => {
+    feedWheel(wheelAcc, e, cellHeight(), term.rows);
+    return false;
+  });
+  term.onData((d) => conn.send(d));
+  term.onBinary((s) => conn.sendBytes(Uint8Array.from(s, (c) => c.charCodeAt(0) & 0xff)));
+  setupTouchScroll($('term'));
+  // Tapping the terminal focuses it (opens the keyboard on mobile).
+  $('term').addEventListener('click', () => {
+    if (touchScroller.consumeSwiped()) return; // the click after a swipe must not touch focus
+    term.focus();
+  });
+  state.term = term;
+  state.fit = fit;
+  doFit();
+}
+
+// Live scroll (C6). Cell height: measured from the rendered screen, else fontSize * lineHeight.
+function cellHeight() {
+  const term = state.term;
+  if (!term) return 16;
+  const scr = $('term').querySelector('.xterm-screen');
+  if (scr && term.rows > 0) {
+    const h = scr.getBoundingClientRect().height / term.rows;
+    if (Number.isFinite(h) && h > 0) return h;
+  }
+  return (term.options.fontSize || 13) * (term.options.lineHeight || 1);
+}
+
+const wheelAcc = new ScrollAccumulator((dir, n) => conn.sendWheel(dir, n));
+const touchScroller = new TouchScroller(wheelAcc, cellHeight);
+
+// Listeners only on #term (history overlay and empty state are siblings: native scroll/selection kept).
+// touchstart / touchend never preventDefault (tap -> focus keeps working); touchmove always does.
+function setupTouchScroll(el) {
+  const t0 = (e) => e.touches[0] || e.changedTouches[0];
+  el.addEventListener('touchstart', (e) => {
+    const t = e.touches[0];
+    touchScroller.start(e.touches.length, t ? t.clientX : 0, t ? t.clientY : 0);
+  }, { passive: true });
+  el.addEventListener('touchmove', (e) => {
+    const t = t0(e);
+    if (touchScroller.move(e.touches.length, t.clientX, t.clientY) && e.cancelable) e.preventDefault();
+  }, { passive: false });
+  el.addEventListener('touchend', (e) => touchScroller.end(e.touches.length), { passive: true });
+  el.addEventListener('touchcancel', (e) => touchScroller.cancel(e.touches.length > 0), { passive: true });
+}
+
+let fitQueued = false;
+function scheduleFit() {
+  if (fitQueued) return;
+  fitQueued = true;
+  requestAnimationFrame(() => { fitQueued = false; doFit(); });
+}
+
+function doFit() {
+  const term = state.term;
+  if (!term || $('app').classList.contains('hidden')) return;
+  try {
+    state.fit.fit();
+  } catch { /* container not measurable yet */ }
+  conn.sendResize(term.cols, term.rows);
+}
+
+function setupViewport() {
+  const root = document.documentElement.style;
+  const vv = window.visualViewport;
+  const update = () => {
+    if (vv) {
+      root.setProperty('--vh', `${vv.height}px`);
+      root.setProperty('--vtop', `${vv.offsetTop}px`);
+    }
+    scheduleFit();
+  };
+  window.addEventListener('resize', update);
+  if (vv) {
+    vv.addEventListener('resize', update);
+    vv.addEventListener('scroll', update);
+    update();
+  }
+  new ResizeObserver(scheduleFit).observe($('termWrap'));
+}
+
+/* ------------------------------------------------------------- connection */
+
+function onStatus(s) {
+  const dot = $('dot');
+  const banner = $('banner');
+  dot.classList.toggle('warn', s === 'connecting' || s === 'retrying');
+  dot.classList.toggle('err', s === 'failed');
+  let text = '';
+  if (s === 'retrying') text = '重新連線中…';
+  else if (s === 'failed') text = `${MSG_UNREACHABLE}｜重新連線中…`;
+  banner.textContent = text;
+  banner.classList.toggle('failed', s === 'failed');
+  banner.classList.toggle('hidden', !text);
+  scheduleFit();
+}
+
+const conn = new Connection({
+  api,
+  getSize: () => (state.term ? { cols: state.term.cols, rows: state.term.rows } : { cols: 80, rows: 24 }),
+  onData: (bytes) => state.term && state.term.write(bytes),
+  onReset: () => state.term && state.term.reset(),
+  onStatus,
+  onAuthLost: () => showLogin(),
+  onGone: (msg) => showListOrEmpty(msg),
+});
+
+function attach(name) {
+  state.current = name;
+  lsSet(LAST_KEY, name);
+  setNotice('');
+  setHeaderSession(name);
+  updateEmpty();
+  closeDrawer();
+  $('copyView').classList.add('hidden');
+  wheelAcc.reset();
+  touchScroller.cancel(false);
+  ensureTerm();
+  state.term.reset();
+  doFit();
+  conn.attach(name);
+  if (matchMedia('(pointer: fine)').matches) state.term.focus();
+}
+
+function detachCurrent() {
+  conn.detach();
+  $('banner').classList.add('hidden');
+  if (state.current !== null && lsGet(LAST_KEY) === state.current) lsDel(LAST_KEY);
+  state.current = null;
+  wheelAcc.reset();
+  touchScroller.cancel(false);
+  if (state.term) state.term.reset();
+  $('copyView').classList.add('hidden');
+  setHeaderSession(null);
+  updateEmpty();
+}
+
+// Detach, refresh the list; show the drawer list or the empty state.
+async function showListOrEmpty(msg) {
+  detachCurrent();
+  try {
+    state.sessions = await api.sessions();
+  } catch (e) {
+    if (isAuthError(e)) return showLogin();
+    state.sessions = [];
+  }
+  setHeaderSession(null);
+  updateEmpty();
+  if (msg) setNotice(msg);
+  if (state.sessions.length) openDrawer();
+  else closeDrawer();
+}
+
+/* ------------------------------------------------------------------- boot */
+
+async function boot() {
+  clearTimeout(state.bootTimer);
+  state.bootTimer = null;
+  let me;
+  let list;
+  try {
+    me = await api.me();
+    list = await api.sessions();
+  } catch (e) {
+    if (isAuthError(e)) return showLogin();
+    // Cannot reach the backend at all: keep retrying with backoff.
+    showView('app');
+    onStatus('failed');
+    state.bootTimer = setTimeout(boot, backoffDelay(state.bootAttempt++));
+    return;
+  }
+  state.bootAttempt = 0;
+  $('pq').textContent = me && me.pq ? me.pq : '';
+  state.sessions = list;
+  showView('app');
+  ensureTerm();
+  onStatus('connected');
+  $('banner').classList.add('hidden');
+  const last = lsGet(LAST_KEY);
+  if (last !== null && list.some((s) => s.name === last)) {
+    attach(last);
+  } else {
+    state.current = null;
+    setHeaderSession(null);
+    updateEmpty();
+    if (list.length) openDrawer();
+  }
+}
+
+/* ----------------------------------------------------------------- drawer */
+
+function renderSessions() {
+  const box = $('sessList');
+  box.replaceChildren();
+  if (!state.sessions.length) {
+    const d = document.createElement('div');
+    d.className = 'sess-empty';
+    d.textContent = '目前沒有 session';
+    box.appendChild(d);
+    return;
+  }
+  for (const s of state.sessions) {
+    const row = document.createElement('div');
+    row.className = 'sess' + (s.name === state.current ? ' cur' : '');
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const n = document.createElement('div');
+    n.textContent = s.name;
+    const info = document.createElement('div');
+    info.textContent = `${s.windows} 視窗` + (s.others > 0 ? ` · 另有 ${s.others} 個裝置連線中` : '');
+    meta.append(n, info);
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'close';
+    close.title = '關閉 session';
+    close.textContent = '關閉';
+    close.addEventListener('click', (e) => { e.stopPropagation(); askClose(s.name); });
+    row.addEventListener('click', () => {
+      if (s.name === state.current) closeDrawer();
+      else attach(s.name);
+    });
+    row.append(meta, close);
+    box.appendChild(row);
+  }
+}
+
+async function refreshSessions() {
+  try {
+    state.sessions = await api.sessions();
+  } catch (e) {
+    if (isAuthError(e)) { showLogin(); return false; }
+  }
+  return true;
+}
+
+async function openDrawer() {
+  renderSessions();
+  $('drawer').classList.remove('hidden');
+  $('scrim').classList.remove('hidden');
+  if (await refreshSessions()) {
+    renderSessions();
+    updateEmpty();
+  }
+}
+
+function closeDrawer() {
+  $('drawer').classList.add('hidden');
+  $('scrim').classList.add('hidden');
+}
+
+function openModal(id) { $(id).classList.remove('hidden'); }
+function closeModal(id) { $(id).classList.add('hidden'); }
+
+function askClose(name) {
+  state.closing = name;
+  $('closeTitle').textContent = `關閉 session「${name}」？`;
+  openModal('closeModal');
+}
+
+async function doClose() {
+  const name = state.closing;
+  closeModal('closeModal');
+  if (name === null) return;
+  state.closing = null;
+  try {
+    await api.deleteSession(name);
+  } catch (e) {
+    if (isAuthError(e)) return showLogin();
+    setNotice('關閉失敗，請稍後再試');
+    return;
+  }
+  const wasCurrent = name === state.current;
+  if (wasCurrent) detachCurrent(); // never auto-create a replacement
+  if (!(await refreshSessions())) return;
+  setHeaderSession(state.current);
+  updateEmpty();
+  renderSessions();
+  if (!state.sessions.length) closeDrawer(); // empty state (never auto-create)
+}
+
+/* ------------------------------------------------------------ new session */
+
+function openNew() {
+  closeDrawer();
+  $('newName').value = '';
+  $('newErr').classList.add('hidden');
+  openModal('newModal');
+  $('newName').focus();
+}
+
+async function createSession() {
+  const name = $('newName').value.trim();
+  const err = $('newErr');
+  const fail = (m) => { err.textContent = m; err.classList.remove('hidden'); };
+  if (name !== '' && !NAME_RE.test(name)) return fail('名稱只能用英數、底線、連字號，最長 32 字');
+  $('newOk').disabled = true;
+  try {
+    const r = await api.createSession(name);
+    closeModal('newModal');
+    state.sessions = state.sessions.concat([{ name: r.name, windows: 1, others: 0 }]);
+    attach(r.name);
+  } catch (e) {
+    if (isAuthError(e)) return showLogin();
+    if (e && e.status === 400) fail('名稱不合法');
+    else fail(e && e.status ? `建立失敗（${e.status}）` : MSG_UNREACHABLE);
+  } finally {
+    $('newOk').disabled = false;
+  }
+}
+
+/* ---------------------------------------------------------------- history */
+
+async function openHistory() {
+  const name = state.current;
+  if (name === null) { setNotice('請先選擇 session'); return; }
+  let text;
+  try {
+    text = await api.history(name);
+  } catch (e) {
+    if (isAuthError(e)) return showLogin();
+    if (e && e.status === 404) return showListOrEmpty('session 已結束');
+    setNotice('無法取得歷史');
+    return;
+  }
+  const pre = $('copyText');
+  pre.textContent = text;
+  $('copyView').classList.remove('hidden');
+  pre.scrollTop = pre.scrollHeight;
+}
+
+/* ------------------------------------------------------------- fullscreen */
+
+const fsEnabled = () => document.fullscreenEnabled || document.webkitFullscreenEnabled;
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+
+function toggleFullscreen() {
+  const el = document.documentElement;
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  } else if (el.requestFullscreen || el.webkitRequestFullscreen) {
+    const p = (el.requestFullscreen || el.webkitRequestFullscreen).call(el);
+    if (p && p.catch) p.catch(() => {});
+  }
+}
+
+/* ----------------------------------------------------------------- wiring */
+
+// Key-bar buttons never take focus (keeps the iOS keyboard open).
+// The action fires on pointerup (pointercancel = the user started scrolling the bar, so no key).
+function noFocus(el, handler) {
+  el.addEventListener('pointerdown', (e) => e.preventDefault());
+  el.addEventListener('mousedown', (e) => e.preventDefault());
+  if (handler) el.addEventListener('pointerup', (e) => { e.preventDefault(); handler(e); });
+}
+
+function setupKeys() {
+  for (const b of document.querySelectorAll('#keys button')) {
+    noFocus(b, () => {
+      const seq = keySequence(b.dataset.k);
+      if (seq !== null) conn.send(seq);
+    });
+  }
+}
+
+function setupCompose() {
+  const cin = $('cin');
+  const grow = () => { cin.style.height = '38px'; cin.style.height = Math.min(cin.scrollHeight, 120) + 'px'; };
+  const submit = () => {
+    // Enter in the textarea is a plain newline; only the 送出 button gets here.
+    submitCompose(cin.value, (d) => conn.send(d), (t) => state.term && state.term.paste(t));
+    cin.value = '';
+    grow();
+  };
+  cin.addEventListener('input', grow);
+  $('compose').addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+  noFocus($('sendBtn')); // keep focus in the textarea; click still submits the form
+}
+
+function setupLogin() {
+  $('loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = $('loginBtn');
+    btn.disabled = true;
+    setLoginError('');
+    try {
+      const { status, data } = await api.login($('pw').value);
+      if (status === 204) {
+        $('pw').value = '';
+        state.bootAttempt = 0;
+        await boot();
+        return;
+      }
+      if (status === 401) {
+        const n = data && Number.isFinite(data.remaining) ? data.remaining : 0;
+        setLoginError(`密碼錯誤（剩餘 ${n} 次）`);
+      } else if (status === 429) {
+        const s = data && Number(data.retry_after_s) > 0 ? Number(data.retry_after_s) : 60;
+        setLoginError(`錯誤次數過多，請 ${Math.max(1, Math.ceil(s / 60))} 分鐘後再試`);
+      } else {
+        setLoginError(`登入失敗（${status}）`);
+      }
+    } catch {
+      setLoginError(MSG_UNREACHABLE);
+    }
+    btn.disabled = false;
+  });
+}
+
+function setupUi() {
+  $('menuBtn').addEventListener('click', openDrawer);
+  $('scrim').addEventListener('click', closeDrawer);
+  $('historyBtn').addEventListener('click', openHistory);
+  $('copyDoneBtn').addEventListener('click', () => $('copyView').classList.add('hidden'));
+  $('newBtn').addEventListener('click', openNew);
+  $('emptyNew').addEventListener('click', openNew);
+  $('emptyList').addEventListener('click', openDrawer);
+  $('newCancel').addEventListener('click', () => closeModal('newModal'));
+  $('newForm').addEventListener('submit', (e) => { e.preventDefault(); createSession(); });
+  $('closeCancel').addEventListener('click', () => closeModal('closeModal'));
+  $('closeOk').addEventListener('click', doClose);
+  $('logoutBtn').addEventListener('click', async () => {
+    try { await api.logout(); } catch { /* go to login regardless */ }
+    showLogin();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    closeModal('newModal');
+    closeModal('closeModal');
+    closeDrawer();
+  });
+
+  if (fsEnabled() && !isStandalone()) {
+    const fs = $('fsBtn');
+    fs.classList.remove('hidden');
+    fs.addEventListener('click', toggleFullscreen);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') wake();
+  });
+  window.addEventListener('online', wake);
+}
+
+function wake() {
+  if (state.current !== null) conn.wake();
+  else if (state.bootTimer && !$('app').classList.contains('hidden')) boot();
+}
+
+setupUi();
+setupKeys();
+setupCompose();
+setupLogin();
+setupViewport();
+boot();
