@@ -66,8 +66,13 @@
     <button type="button" data-k="PgUp">PgUp</button>
     <button type="button" data-k="PgDn">PgDn</button>
   </div>
+  <div id="voiceStatus" hidden>
+    <span id="voiceMsg"></span>
+    <button id="voiceRetry" type="button" hidden>重試</button>
+  </div>
   <form id="compose">
     <textarea id="cin" placeholder="輸入框：Enter 換行；送出不含 Enter，空白送出 = Enter" rows="1"></textarea>
+    <button id="micBtn" type="button" title="語音輸入" aria-label="語音輸入" hidden>🎤</button>
     <button id="sendBtn" class="send">送出</button>
   </form>
 </section>

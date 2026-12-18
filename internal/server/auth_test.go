@@ -62,6 +62,11 @@ type testHarness struct {
 
 func startTestServer(t *testing.T, password string, peers ...tsapitest.Peer) *testHarness {
 	t.Helper()
+	return startTestServerVoice(t, password, nil, peers...)
+}
+
+func startTestServerVoice(t *testing.T, password string, v server.Voice, peers ...tsapitest.Peer) *testHarness {
+	t.Helper()
 	f, roots := setup(t, []string{"127.0.0.1"})
 	if len(peers) > 0 {
 		f.SetStatus(tsapitest.OK(tsapitest.StatusBody(5, host+".", []string{"127.0.0.1"}, peers...)))
@@ -76,6 +81,7 @@ func startTestServer(t *testing.T, password string, peers ...tsapitest.Peer) *te
 		Static: web.Static(),
 		Auth:   mgr,
 		Logf:   t.Logf,
+		Voice:  v,
 	})
 	if err != nil {
 		cancel()
@@ -215,8 +221,8 @@ func TestLoginCookieLogoutAndSessionsMode(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("auth /api/me status = %d, want 200", resp.StatusCode)
 	}
-	var me map[string]string
-	if err := json.Unmarshal(body, &me); err != nil || me["pq"] != "PQ-TLS" {
+	var me map[string]any
+	if err := json.Unmarshal(body, &me); err != nil || me["pq"] != "PQ-TLS" || me["voice"] != false {
 		t.Fatalf("/api/me body = %q, want pq=PQ-TLS", body)
 	}
 
@@ -431,7 +437,7 @@ func TestMePQLabelRealTLS(t *testing.T) {
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("status = %d, want 200", resp.StatusCode)
 			}
-			var got map[string]string
+			var got map[string]any
 			if err := json.Unmarshal(body, &got); err != nil || got["pq"] != tc.wantPQ {
 				t.Fatalf("body = %q, want pq=%q", body, tc.wantPQ)
 			}

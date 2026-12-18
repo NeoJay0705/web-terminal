@@ -55,7 +55,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"pq": tlsgate.PQLabel(r.TLS)})
+	writeJSON(w, http.StatusOK, map[string]any{"pq": tlsgate.PQLabel(r.TLS), "voice": s.voice != nil})
 }
 
 type sessionResponse struct {

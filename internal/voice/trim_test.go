@@ -1,0 +1,166 @@
+package voice
+
+import (
+	"math"
+	"math/rand"
+	"testing"
+)
+
+const msSamples = SampleRate / 1000
+
+func silence(ms int) []int16 { return make([]int16, ms*msSamples) }
+
+// tone returns a 440 Hz sine with the given RMS level in dBFS.
+func tone(ms int, rmsDB float64) []int16 { return toneN(ms*msSamples, rmsDB) }
+
+func toneN(n int, rmsDB float64) []int16 {
+	peak := math.Pow(10, rmsDB/20) * math.Sqrt2 * 32768
+	out := make([]int16, n)
+	for i := range out {
+		out[i] = int16(math.Round(peak * math.Sin(2*math.Pi*440*float64(i)/SampleRate)))
+	}
+	return out
+}
+
+func noise(ms int, rmsDB float64, seed int64) []int16 {
+	r := rand.New(rand.NewSource(seed))
+	sd := math.Pow(10, rmsDB/20) * 32768
+	out := make([]int16, ms*msSamples)
+	for i := range out {
+		v := math.Round(r.NormFloat64() * sd)
+		out[i] = int16(math.Max(-32768, math.Min(32767, v)))
+	}
+	return out
+}
+
+func cat(parts ...[]int16) []int16 {
+	var out []int16
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+func TestVV1TrimEdgePadding(t *testing.T) {
+	in := cat(silence(2000), tone(1000, -20), silence(2000))
+	out, speech := Trim(in)
+	if !speech {
+		t.Fatal("expected speech")
+	}
+	if want := 1400 * msSamples; len(out) != want {
+		t.Fatalf("len = %d ms, want 1400 ms", len(out)/msSamples)
+	}
+	// Starts with exactly 200 ms of silence then the tone.
+	for i := 0; i < 200*msSamples; i++ {
+		if out[i] != 0 {
+			t.Fatalf("sample %d not silent", i)
+		}
+	}
+	if out[200*msSamples+100] == 0 && out[200*msSamples+101] == 0 && out[200*msSamples+102] == 0 {
+		t.Fatal("tone not present after 200 ms of padding")
+	}
+}
+
+func TestVV1TrimEdgePaddingClampedToInput(t *testing.T) {
+	in := cat(silence(100), tone(1000, -20), silence(100))
+	out, speech := Trim(in)
+	if !speech || len(out) != len(in) {
+		t.Fatalf("speech=%v len=%d want %d (padding cannot exceed the original)", speech, len(out), len(in))
+	}
+}
+
+func TestVV1TrimLongPauseShortenedTo300ms(t *testing.T) {
+	in := cat(silence(2000), tone(1000, -20), silence(1000), tone(1000, -20), silence(2000))
+	out, speech := Trim(in)
+	if !speech {
+		t.Fatal("expected speech")
+	}
+	// 200 pad + 1000 tone + 150 | 150 + 1000 tone + 200 pad, joined with a
+	// 5 ms overlap: the pause is 150+150-5 = 295 ms in the output.
+	want := (200+1000+150+150+1000+200)*msSamples - 5*msSamples
+	if len(out) != want {
+		t.Fatalf("len = %d samples (%.1f ms), want %d", len(out), float64(len(out))/msSamples, want)
+	}
+	pauseMs := float64(len(out)-(200+1000+1000+200)*msSamples) / msSamples
+	if pauseMs < 290 || pauseMs > 300 {
+		t.Fatalf("pause = %.1f ms, want ~300", pauseMs)
+	}
+}
+
+func TestVV1TrimShortPausesKept(t *testing.T) {
+	for _, pause := range []int{400, 600} {
+		in := cat(silence(1000), tone(500, -20), silence(pause), tone(500, -20), silence(1000))
+		out, speech := Trim(in)
+		if !speech {
+			t.Fatalf("pause %d: expected speech", pause)
+		}
+		want := (200 + 500 + pause + 500 + 200) * msSamples
+		if len(out) != want {
+			t.Fatalf("pause %d ms: len = %d ms, want %d ms (pause kept intact)", pause, len(out)/msSamples, want/msSamples)
+		}
+	}
+	// Just over the limit is shortened.
+	in := cat(silence(1000), tone(500, -20), silence(640), tone(500, -20), silence(1000))
+	out, _ := Trim(in)
+	if want := (200+500+150+150+500+200)*msSamples - 5*msSamples; len(out) != want {
+		t.Fatalf("pause 640 ms: len = %d, want %d", len(out), want)
+	}
+}
+
+func TestVV1TrimPartialTrailingFrameKept(t *testing.T) {
+	// 1 s of silence, then a tone that runs to the very end; the total is
+	// not a multiple of the 320-sample frame.
+	in := cat(silence(1000), toneN(8100, -20))
+	out, speech := Trim(in)
+	if !speech {
+		t.Fatal("expected speech")
+	}
+	if want := 200*msSamples + 8100; len(out) != want {
+		t.Fatalf("len = %d, want %d (trailing partial frame must be kept)", len(out), want)
+	}
+	if out[len(out)-1] != in[len(in)-1] {
+		t.Fatal("last sample differs")
+	}
+}
+
+func TestVV1TrimNoSpeech(t *testing.T) {
+	cases := map[string][]int16{
+		"silence":                            silence(3000),
+		"-55 dBFS noise":                     noise(3000, -55, 1),
+		"-40 dBFS steady noise":              noise(3000, -40, 2),
+		"single 200 ms burst":                cat(silence(1500), tone(200, -20), silence(1500)),
+		"280 ms of speech":                   cat(silence(1500), tone(280, -20), silence(1500)),
+		"-50 dBFS tone over digital silence": cat(silence(1000), tone(1000, -50), silence(1000)),
+		"30 ms click":                        cat(silence(1500), tone(30, -10), silence(1500)),
+		"shorter than a frame":               make([]int16, 100),
+		"empty":                              nil,
+	}
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			out, speech := Trim(in)
+			if speech || out != nil {
+				t.Fatalf("speech=%v len(out)=%d, want no speech", speech, len(out))
+			}
+		})
+	}
+}
+
+func TestVV1TrimSpeechDetected(t *testing.T) {
+	// Exactly the minimum, and speech over low background noise.
+	if _, speech := Trim(cat(silence(1500), tone(300, -20), silence(1500))); !speech {
+		t.Fatal("300 ms of speech must count as speech")
+	}
+	mix := make([]int16, 0)
+	bg := noise(3000, -60, 3)
+	sp := cat(silence(1000), tone(1000, -20), silence(1000))
+	for i := range bg {
+		mix = append(mix, bg[i]+sp[i])
+	}
+	out, speech := Trim(mix)
+	if !speech {
+		t.Fatal("speech over -60 dBFS noise not detected")
+	}
+	if len(out) >= len(mix) || len(out) < 1000*msSamples {
+		t.Fatalf("unexpected output length %d ms", len(out)/msSamples)
+	}
+}

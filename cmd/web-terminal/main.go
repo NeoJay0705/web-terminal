@@ -10,7 +10,9 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -20,6 +22,7 @@ import (
 	"web-terminal/internal/server"
 	"web-terminal/internal/tmux"
 	"web-terminal/internal/tsapi"
+	"web-terminal/internal/voice"
 	"web-terminal/web"
 )
 
@@ -133,12 +136,33 @@ func passwd(args []string, geteuid func() int, stdin io.Reader, tty ttyReader, s
 	return 0
 }
 
+// resolveAgy resolves the --agy flag to an absolute path. "" disables voice;
+// a path that cannot be found disables voice too, logged once. It returns ""
+// when disabled.
+func resolveAgy(flagValue string, logf func(string, ...any)) string {
+	if flagValue == "" {
+		return ""
+	}
+	p, err := exec.LookPath(flagValue)
+	if err != nil {
+		logf("voice dictation disabled: agy %q not found", flagValue)
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		logf("voice dictation disabled: agy %q not found", flagValue)
+		return ""
+	}
+	return abs
+}
+
 func serve(args []string, geteuid func() int, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	port := fs.Int("port", 8443, "TCP port to listen on (Tailscale IPs only)")
 	socket := fs.String("tailscaled-socket", tsapi.DefaultSocket, "tailscaled unix socket path")
 	tmuxSocket := fs.String("tmux-socket", "", "tmux socket name (empty uses default tmux socket)")
+	agyFlag := fs.String("agy", "agy", "agy executable for voice dictation (empty disables voice)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -169,17 +193,33 @@ func serve(args []string, geteuid func() int, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	srv, err := server.New(ctx, server.Options{
+	// The Worker is only constructed here (no process, no files); it is
+	// started after server.New succeeds and closed after Serve returns.
+	var worker *voice.Worker
+	opts := server.Options{
 		Port:   *port,
 		API:    tsapi.New(*socket),
 		Static: web.Static(),
 		Auth:   authMgr,
 		Tmux:   &tmux.Client{Socket: *tmuxSocket},
 		Logf:   log.Printf,
-	})
+	}
+	if agy := resolveAgy(*agyFlag, log.Printf); agy != "" {
+		worker = voice.NewWorker(voice.WorkerConfig{
+			AgyPath: agy,
+			WorkDir: filepath.Join(dir, "voice"),
+			Logf:    log.Printf,
+		})
+		opts.Voice = voice.NewService(worker) // only non-nil when voice is enabled
+	}
+	srv, err := server.New(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, "web-terminal:", err)
 		return 1
+	}
+	if worker != nil {
+		worker.StartBackground()
+		defer worker.Close()
 	}
 	for _, a := range srv.Addrs() {
 		log.Printf("listening on %s", a)

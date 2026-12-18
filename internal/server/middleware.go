@@ -11,6 +11,9 @@ import (
 const (
 	cspHeaderValue  = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
 	maxAPIBodyBytes = 64 << 10 // 64 KiB
+
+	voiceTranscribePath = "/api/voice/transcribe"
+	maxVoiceBodyBytes   = 4 << 20 // 4 MiB; 2 min of 16 kHz mono 16-bit WAV is ~3.84 MB
 )
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -58,7 +61,9 @@ func originCheckMiddleware(expectedOrigin string, next http.Handler) http.Handle
 
 func apiBodyLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") {
+		if r.URL.Path == voiceTranscribePath {
+			r.Body = http.MaxBytesReader(w, r.Body, maxVoiceBodyBytes)
+		} else if strings.HasPrefix(r.URL.Path, "/api/") {
 			r.Body = http.MaxBytesReader(w, r.Body, maxAPIBodyBytes)
 		}
 		next.ServeHTTP(w, r)

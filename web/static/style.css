@@ -11,7 +11,7 @@ body { position: fixed; left: 0; right: 0; top: var(--vtop); height: var(--vh); 
 button { font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line);
   border-radius: 6px; padding: 6px 10px; cursor: pointer; }
 button:active { background: #3c3c3c; }
-.hidden { display: none !important; }
+.hidden, [hidden] { display: none !important; }
 
 /* ---------- Login ---------- */
 #login { height: 100%; display: flex; align-items: center; justify-content: center; padding: 16px; }
@@ -45,19 +45,31 @@ header .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-ove
 #term { position: absolute; inset: 0; padding: 6px 8px; overflow: hidden; background: var(--bg); touch-action: none; }
 #term .xterm { height: 100%; }
 
-/* key bar + compose: touch devices only */
-#keys, #compose { display: none; }
+/* key bar: touch devices only */
+#keys { display: none; }
 @media (pointer: coarse) {
   #keys { flex: 0 0 auto; display: flex; gap: 4px; padding: 4px 6px; overflow-x: auto; background: var(--panel);
     border-top: 1px solid var(--line); scrollbar-width: none; }
   #keys::-webkit-scrollbar { display: none; }
   #keys button { flex: 0 0 auto; min-width: 42px; padding: 8px 6px; font-size: 13px; touch-action: manipulation; }
-  #compose { flex: 0 0 auto; display: flex; gap: 6px; padding: 6px; background: var(--panel);
-    padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
-  #compose textarea { flex: 1; resize: none; height: 38px; max-height: 120px; padding: 8px; font-size: 16px;
-    background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; font-family: inherit; }
-  #compose .send { background: var(--accent); color: #000; border: 0; }
 }
+
+/* voice status + compose: all devices */
+#voiceStatus { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 5px 8px;
+  background: var(--panel); border-top: 1px solid var(--line); font-size: 13px; color: var(--fg); }
+#voiceStatus.recording { color: #ff9d9d; }
+#voiceStatus.error { background: #4a1f1f; color: #ff9d9d; }
+#voiceMsg { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#voiceRetry { flex: 0 0 auto; padding: 3px 10px; font-size: 13px; }
+
+#compose { flex: 0 0 auto; display: flex; gap: 6px; padding: 6px; background: var(--panel);
+  border-top: 1px solid var(--line); padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
+#compose textarea { flex: 1; resize: none; height: 38px; max-height: 120px; padding: 8px; font-size: 16px;
+  background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; font-family: inherit; }
+#compose .send { background: var(--accent); color: #000; border: 0; }
+#micBtn { min-width: 40px; padding: 6px 10px; font-size: 16px; line-height: 1; }
+#micBtn.recording { color: var(--err); border-color: var(--err); background: #3a1f1f; }
+#micBtn:disabled { opacity: .5; cursor: default; }
 
 /* drawer */
 #scrim { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 20; }

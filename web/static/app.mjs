@@ -1,11 +1,14 @@
 import { Terminal } from './vendor/xterm.mjs';
 import { FitAddon } from './vendor/addon-fit.mjs';
 import { Unicode11Addon } from './vendor/addon-unicode11.mjs';
-import { api, isAuthError } from './api.mjs';
+import { api, isAuthError, postAudio } from './api.mjs';
 import { Connection, backoffDelay } from './connection.mjs';
 import {
   ScrollAccumulator, TouchScroller, feedWheel, keySequence, shiftEnterHandler, submitCompose,
 } from './input.mjs';
+import {
+  VoiceController, appendText, createBrowserRecorder, voiceSupported,
+} from './voice.mjs';
 
 const $ = (id) => document.getElementById(id);
 const NAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
@@ -39,6 +42,8 @@ function showView(id) {
 
 function showLogin(msg) {
   clearTimeout(state.bootTimer);
+  voice.reset();
+  $('micBtn').hidden = true;
   conn.detach();
   wheelAcc.reset();
   touchScroller.cancel(false);
@@ -273,6 +278,7 @@ async function boot() {
   }
   state.bootAttempt = 0;
   $('pq').textContent = me && me.pq ? me.pq : '';
+  $('micBtn').hidden = !voiceSupported(me);
   state.sessions = list;
   showView('app');
   ensureTerm();
@@ -476,7 +482,50 @@ function setupCompose() {
   cin.addEventListener('input', grow);
   $('compose').addEventListener('submit', (e) => { e.preventDefault(); submit(); });
   noFocus($('sendBtn')); // keep focus in the textarea; click still submits the form
+  $('micBtn').addEventListener('click', () => { voice.toggle(); });
+  $('voiceRetry').addEventListener('click', () => { voice.retry(); });
 }
+
+const voice = new VoiceController({
+  recorderFactory: createBrowserRecorder,
+  postAudio: (blob, signal) => postAudio('/api/voice/transcribe', blob, undefined, signal),
+  onState: (s) => {
+    const btn = $('micBtn');
+    btn.classList.toggle('recording', s === 'recording');
+    btn.disabled = s === 'busy';
+    btn.textContent = s === 'recording' ? '■' : '🎤';
+    const label = s === 'recording' ? '停止錄音' : (s === 'busy' ? '辨識中' : '語音輸入');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  },
+  onStatus: (st) => {
+    const bar = $('voiceStatus');
+    const msg = $('voiceMsg');
+    const retry = $('voiceRetry');
+    if (!st) {
+      bar.hidden = true;
+      msg.textContent = '';
+      retry.hidden = true;
+      bar.classList.remove('recording', 'error');
+    } else {
+      bar.hidden = false;
+      msg.textContent = st.text;
+      retry.hidden = !st.retry;
+      bar.classList.toggle('recording', st.kind === 'recording');
+      bar.classList.toggle('error', st.kind === 'error');
+    }
+    scheduleFit();
+  },
+  onTranscript: (text) => {
+    const cin = $('cin');
+    cin.value = appendText(cin.value, text);
+    const end = cin.value.length;
+    cin.selectionStart = end;
+    cin.selectionEnd = end;
+    cin.dispatchEvent(new Event('input'));
+  },
+  onAuthLost: () => showLogin(),
+});
 
 function setupLogin() {
   $('loginForm').addEventListener('submit', async (e) => {
@@ -521,6 +570,7 @@ function setupUi() {
   $('closeCancel').addEventListener('click', () => closeModal('closeModal'));
   $('closeOk').addEventListener('click', doClose);
   $('logoutBtn').addEventListener('click', async () => {
+    voice.reset();
     try { await api.logout(); } catch { /* go to login regardless */ }
     showLogin();
   });

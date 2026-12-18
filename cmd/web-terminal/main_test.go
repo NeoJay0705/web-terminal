@@ -226,3 +226,78 @@ func TestServeAcceptsTmuxSocketFlag(t *testing.T) {
 		t.Fatalf("code=%d stderr=%q, want exit 1 with password message", code, errb.String())
 	}
 }
+
+func TestServeAcceptsAgyFlag(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	var out, errb bytes.Buffer
+	code := run([]string{"serve", "--agy", "", "--tailscaled-socket", "/nonexistent/ts.sock"}, func() int { return 1000 }, &out, &errb)
+	if code != 1 || !strings.Contains(errb.String(), "web-terminal passwd") {
+		t.Fatalf("code=%d stderr=%q, want exit 1 with password message (flag accepted)", code, errb.String())
+	}
+}
+
+func TestResolveAgy(t *testing.T) {
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, format) }
+
+	if got := resolveAgy("", logf); got != "" || len(logs) != 0 {
+		t.Fatalf("empty flag: got %q, logs %v; want disabled silently", got, logs)
+	}
+	if got := resolveAgy("/nonexistent/dir/agy", logf); got != "" || len(logs) != 1 {
+		t.Fatalf("missing agy: got %q, logs %v; want disabled with one log", got, logs)
+	}
+	if got := resolveAgy("wt-no-such-agy-binary", logf); got != "" || len(logs) != 2 {
+		t.Fatalf("missing agy on PATH: got %q, logs %v", got, logs)
+	}
+
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "agy")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveAgy(fake, logf); got != fake {
+		t.Fatalf("explicit path: got %q", got)
+	}
+	t.Setenv("PATH", dir)
+	if got := resolveAgy("agy", logf); got != fake {
+		t.Fatalf("PATH lookup: got %q, want %q", got, fake)
+	}
+}
+
+func TestResolveAgyRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "agy")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, format) }
+
+	got := resolveAgy("./agy", logf)
+	if !filepath.IsAbs(got) {
+		t.Fatalf("relative path: got %q, want absolute path", got)
+	}
+	wantAbs, err := filepath.Abs("./agy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != wantAbs {
+		t.Fatalf("relative path: got %q, want %q", got, wantAbs)
+	}
+	fiGot, err := os.Stat(got)
+	if err != nil {
+		t.Fatalf("stat(%q): %v", got, err)
+	}
+	fiFake, err := os.Stat(fake)
+	if err != nil {
+		t.Fatalf("stat(%q): %v", fake, err)
+	}
+	if !os.SameFile(fiGot, fiFake) {
+		t.Fatalf("%q does not point to %q", got, fake)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("unexpected logs: %v", logs)
+	}
+}

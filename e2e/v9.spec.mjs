@@ -1,6 +1,7 @@
-// V9 + V9b: real server binary + real Chromium (design §5.2, §8.3).
+// V9 + V9b + VV5: real server binary + real Chromium (design §5.2, §8.3; voice design §5 VV5).
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 
 const URL_ = () => process.env.WT_E2E_URL;
 const PASSWORD = () => process.env.WT_E2E_PASSWORD;
@@ -76,13 +77,15 @@ async function touchTap(cdp, x, y) {
   });
 }
 
-function watch(page) {
+// `allowed` lists extra console-error patterns that a step injects on purpose (e.g. the mocked 502).
+function watch(page, allowed = []) {
   const bad = [];
   page.on('pageerror', (e) => bad.push(`pageerror: ${e.message}`));
   page.on('console', (m) => {
     if (m.type() !== 'error') return;
     const t = m.text();
     if (/Failed to load resource: the server responded with a status of (401|429)/.test(t)) return; // expected
+    if (allowed.some((re) => re.test(t))) return;
     bad.push(`console.error: ${t}`);
   });
   return bad;
@@ -113,16 +116,31 @@ async function createSession(page, name) {
 
 test.describe.configure({ mode: 'serial' });
 
-test.afterAll(() => {
+let micBrowser = null;
+test.afterAll(async () => {
+  if (micBrowser) await micBrowser.close().catch(() => {});
   // belt and braces; global teardown also kills the server.
   try { tmux('kill-server'); } catch { /* none running */ }
 });
 
-test('V9 + V9b desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter', async ({ browser }) => {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+const readLines = (file) => readFileSync(file, 'utf8').split('\n').filter(Boolean);
+const fakeEvents = () => readLines(process.env.WT_E2E_FAKE_AGY_EVENTS).map((l) => JSON.parse(l));
+const fakeCleaned = () => readLines(process.env.WT_E2E_FAKE_AGY_CLEAN_LOG);
+
+test('V9 + V9b + VV5 desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter, V5a-d', async ({ playwright }) => {
+  // Chrome fake microphone: auto-grant the prompt, capture from a generated WAV (see global-setup.mjs).
+  micBrowser = await playwright.chromium.launch({
+    args: [
+      '--use-fake-ui-for-media-stream',
+      '--use-fake-device-for-media-stream',
+      `--use-file-for-fake-audio-capture=${process.env.WT_E2E_FAKE_MIC_WAV}`,
+    ],
+  });
+  const context = await micBrowser.newContext({ viewport: { width: 1280, height: 800 }, permissions: ['microphone'] });
   await context.addInitScript(CSP_HOOK);
   const page = await context.newPage();
-  const bad = watch(page);
+  // V5c injects exactly one 502 on purpose; Chrome logs it as a console error.
+  const bad = watch(page, [/Failed to load resource: the server responded with a status of 502/]);
 
   await test.step('a. login view; wrong password -> remaining attempts; correct -> main view', async () => {
     await page.goto(URL_());
@@ -275,6 +293,96 @@ test('V9 + V9b desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter', async 
     await page.reload();
     await expect(page.locator('#login')).toBeVisible();
     await expect(page.locator('#app')).toBeHidden();
+  });
+
+  // ---- VV5: voice dictation (real binary + fake agy + Chrome fake microphone + real CSP) ----
+  const micBtn = page.locator('#micBtn');
+  const cin = page.locator('#cin');
+  const voiceStatus = page.locator('#voiceStatus');
+  const stopRecording = async () => {
+    await expect(voiceStatus).toContainText('錄音中'); // worklet loaded under the CSP, recording started
+    await sleep(2000);
+    await micBtn.click();
+  };
+
+  await test.step('V5a. desktop: #compose and #micBtn visible, #keys hidden', async () => {
+    await login(page, PASSWORD()); // after k the page is on the login view
+    await expect(page.locator('#app')).toBeVisible();
+    await createSession(page, 'e2ev');
+    await expect(page.locator('#compose')).toBeVisible();
+    await expect(micBtn).toBeVisible();
+    await expect(page.locator('#keys')).toBeHidden();
+  });
+
+  await test.step('V5b. record -> stop -> 辨識中 -> text appended after existing text; fake saw WAV; clean called with the sid', async () => {
+    await cin.fill('echo ');
+    await micBtn.click();
+    await stopRecording();
+    await expect(voiceStatus).toContainText('辨識中');
+    await expect(cin).toHaveValue('echo git status'); // space rule: no extra space (existing ends with a space)
+    await expect(voiceStatus).toBeHidden();
+    await expect(micBtn).toBeEnabled();
+    // not executed: the result only lands in the input box
+    expect((await rowsOf(page)).includes('git status')).toBe(false);
+
+    const ev = fakeEvents();
+    const start = ev.find((e) => e.ev === 'start');
+    expect(start.args).toEqual(['--agent', 'wt_stt', '--include-default-customizations=false', '--sandbox']);
+    const sess = ev.filter((e) => e.ev === 'session/new');
+    const prompts = ev.filter((e) => e.ev === 'prompt');
+    expect(sess).toHaveLength(1);
+    expect(prompts).toHaveLength(1);
+    const sid = sess[0].sid;
+    expect(sid).toMatch(/^[0-9a-f-]{36}$/);
+    expect(ev.find((e) => e.ev === 'set_model')).toMatchObject({ sid, modelId: 'gemini-4-hydrogen-low' });
+    expect(prompts[0]).toMatchObject({ sid, mime: 'audio/wav', riff: true });
+    expect(prompts[0].audioBytes).toBeGreaterThan(16000 * 2 * 1); // > 1 s of 16 kHz/16-bit survived the trimmer
+    await expect.poll(fakeCleaned, { message: 'agy conversations clean --yes <sid> called' }).toEqual([sid]);
+  });
+
+  await test.step('V5c. first POST fails (502) -> 辨識失敗 + 重試 -> retry body byte-identical -> text appended', async () => {
+    const bodies = [];
+    let n = 0;
+    await page.route('**/api/voice/transcribe', async (route) => {
+      bodies.push(route.request().postDataBuffer());
+      if (n++ === 0) {
+        await route.fulfill({ status: 502, contentType: 'application/json', body: '{"error":"failed"}' });
+      } else {
+        await route.continue();
+      }
+    });
+    await cin.fill('');
+    await micBtn.click();
+    await stopRecording();
+    await expect(voiceStatus).toContainText('辨識失敗');
+    await expect(page.locator('#voiceRetry')).toBeVisible();
+    await expect(cin).toHaveValue('');
+    await page.locator('#voiceRetry').click();
+    await expect(cin).toHaveValue('git status');
+    await expect(voiceStatus).toBeHidden();
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).not.toBeNull();
+    expect(bodies[0].length).toBeGreaterThan(44);
+    expect(Buffer.compare(bodies[0], bodies[1]), 'retry body is byte-identical').toBe(0);
+    await page.unroute('**/api/voice/transcribe');
+    // the failed attempt never reached agy: exactly one more session, cleaned too
+    await expect.poll(() => fakeCleaned().length).toBe(2);
+    expect(fakeEvents().filter((e) => e.ev === 'session/new')).toHaveLength(2);
+  });
+
+  await test.step('V5d. /api/me with voice:false on a fresh load -> #micBtn not visible', async () => {
+    await page.route('**/api/me', async (route) => {
+      const res = await route.fetch();
+      const me = await res.json();
+      await route.fulfill({ response: res, json: { ...me, voice: false } });
+    });
+    await page.reload();
+    await expect(page.locator('#app')).toBeVisible();
+    await expect(page.locator('#pq')).toHaveText('PQ-TLS'); // boot finished
+    await expect(page.locator('#compose')).toBeVisible();
+    await expect(micBtn).toBeHidden();
+    await page.unroute('**/api/me');
+    tmux('kill-session', '-t', '=e2ev');
   });
 
   expect(bad, 'no console errors / CSP violations').toEqual([]);

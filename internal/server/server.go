@@ -44,6 +44,15 @@ type Options struct {
 	IdleTimeout       time.Duration
 	AuthCheckInterval time.Duration
 	Logf              func(format string, args ...any)
+	// Voice transcribes uploaded WAV audio. nil disables voice dictation
+	// (no route, and /api/me reports "voice": false).
+	Voice Voice
+}
+
+// Voice turns a 16 kHz mono 16-bit WAV file into text. Errors are classified
+// with the sentinel errors of package voice.
+type Voice interface {
+	Transcribe(ctx context.Context, wav []byte) (string, error)
 }
 
 type attachKey struct {
@@ -61,6 +70,7 @@ type Server struct {
 	idleTimeout       time.Duration
 	authCheckInterval time.Duration
 	logf              func(string, ...any)
+	voice             Voice
 
 	attachMu sync.Mutex
 	attached map[attachKey]int
@@ -133,6 +143,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		idleTimeout:       idleTimeout,
 		authCheckInterval: authCheckInterval,
 		logf:              logf,
+		voice:             opts.Voice,
 		attached:          make(map[attachKey]int),
 		baseCtx:           baseCtx,
 		baseCancel:        baseCancel,
@@ -146,6 +157,9 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	mux.Handle("POST /api/sessions", s.requireAuth(http.HandlerFunc(s.handleCreateSession)))
 	mux.Handle("DELETE /api/sessions/{name}", s.requireAuth(http.HandlerFunc(s.handleDeleteSession)))
 	mux.Handle("GET /api/sessions/{name}/history", s.requireAuth(http.HandlerFunc(s.handleSessionHistory)))
+	if s.voice != nil {
+		mux.Handle("POST "+voiceTranscribePath, s.requireAuth(http.HandlerFunc(s.handleVoiceTranscribe)))
+	}
 	mux.Handle("GET /ws", s.requireAuth(http.HandlerFunc(s.handleWS)))
 	mux.Handle("/", http.FileServerFS(opts.Static))
 

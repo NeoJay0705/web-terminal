@@ -31,6 +31,35 @@ function canConnect(host, port) {
   });
 }
 
+// Synthetic "speech" for Chrome's fake microphone: 48 kHz mono 16-bit PCM, ~3 s,
+// syllable-like bursts (AM 3 Hz) of a 300 Hz + 1200 Hz mix at about -20 dBFS RMS.
+// Generated at setup time; no recording, nothing stored in the repo.
+function fakeMicWav() {
+  const rate = 48000;
+  const n = rate * 3;
+  const pcm = Buffer.alloc(44 + n * 2);
+  pcm.write('RIFF', 0, 'latin1');
+  pcm.writeUInt32LE(36 + n * 2, 4);
+  pcm.write('WAVEfmt ', 8, 'latin1');
+  pcm.writeUInt32LE(16, 16);
+  pcm.writeUInt16LE(1, 20);
+  pcm.writeUInt16LE(1, 22);
+  pcm.writeUInt32LE(rate, 24);
+  pcm.writeUInt32LE(rate * 2, 28);
+  pcm.writeUInt16LE(2, 32);
+  pcm.writeUInt16LE(16, 34);
+  pcm.write('data', 36, 'latin1');
+  pcm.writeUInt32LE(n * 2, 40);
+  const amp = 0.22 * 32767 * 0.9; // measured RMS of the whole clip is about -20 dBFS (peak about -11)
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const env = 0.5 + 0.5 * Math.sin(2 * Math.PI * 3 * t);
+    const v = (Math.sin(2 * Math.PI * 300 * t) + Math.sin(2 * Math.PI * 1200 * t)) * 0.5 * (0.6 + 0.8 * env);
+    pcm.writeInt16LE(Math.round(v * amp), 44 + i * 2);
+  }
+  return pcm;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export default async function globalSetup() {
@@ -70,6 +99,14 @@ export default async function globalSetup() {
     const pw = spawnSync(bin, ['passwd'], { input: `${password}\n`, env: baseEnv, encoding: 'utf8' });
     if (pw.status !== 0) throw new Error(`passwd failed: ${pw.stderr}`);
 
+    const micWav = path.join(tmp, 'fake-mic.wav');
+    writeFileSync(micWav, fakeMicWav());
+    const fakeAgy = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs'); // executable in the repo
+    const cleanLog = path.join(tmp, 'fake-agy-clean.log');
+    const eventsLog = path.join(tmp, 'fake-agy-events.log');
+    writeFileSync(cleanLog, '');
+    writeFileSync(eventsLog, '');
+
     const status = JSON.parse(execFileSync('tailscale', ['status', '--json'], { encoding: 'utf8', maxBuffer: 64 << 20 }));
     const dns = String(status.Self.DNSName).replace(/\.$/, '');
     if (!dns) throw new Error('tailscale status: Self.DNSName is empty');
@@ -77,8 +114,8 @@ export default async function globalSetup() {
     const port = await freePort();
     const logPath = path.join(tmp, 'server.log');
     const logFd = openSync(logPath, 'w');
-    server = spawn(bin, ['serve', '--port', String(port), '--tmux-socket', tmuxSocket], {
-      env: baseEnv,
+    server = spawn(bin, ['serve', '--port', String(port), '--tmux-socket', tmuxSocket, '--agy', fakeAgy], {
+      env: { ...baseEnv, WT_FAKE_AGY_CLEAN_LOG: cleanLog, WT_FAKE_AGY_EVENTS: eventsLog },
       stdio: ['ignore', logFd, logFd],
     });
     writeFileSync(path.join(tmp, 'server.pid'), String(server.pid));
@@ -97,6 +134,9 @@ export default async function globalSetup() {
     process.env.WT_E2E_PASSWORD = password;
     process.env.WT_E2E_TMUX_SOCKET = tmuxSocket;
     process.env.WT_E2E_TMUX_TMPDIR = tmuxTmp;
+    process.env.WT_E2E_FAKE_MIC_WAV = micWav;
+    process.env.WT_E2E_FAKE_AGY_CLEAN_LOG = cleanLog;
+    process.env.WT_E2E_FAKE_AGY_EVENTS = eventsLog;
   } catch (e) {
     await teardown();
     throw e;

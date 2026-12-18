@@ -17,6 +17,7 @@ async function readJson(r) {
 }
 
 export const REQUEST_TIMEOUT_MS = 10000;
+export const VOICE_TIMEOUT_MS = 45000;
 
 export async function request(method, path, body, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
@@ -55,6 +56,64 @@ export async function request(method, path, body, timeoutMs = REQUEST_TIMEOUT_MS
 async function okJson(r) {
   if (!r.ok) throw new ApiError(r.status, await readJson(r));
   return readJson(r);
+}
+
+export async function postAudio(path, blob, timeoutMs = VOICE_TIMEOUT_MS, signal) {
+  if (signal && signal.aborted) {
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+  const controller = new AbortController();
+  let abortedByCaller = false;
+  let onExternalAbort = null;
+  let timer = null;
+  let timedOut = false;
+  try {
+    const init = {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: blob,
+      signal: controller.signal,
+    };
+    const fetchPromise = fetch(path, init);
+    fetchPromise.catch(() => {});
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reject(new TypeError('request timeout'));
+      }, timeoutMs);
+    });
+    const races = [fetchPromise, timeoutPromise];
+    if (signal) {
+      races.push(new Promise((_, reject) => {
+        onExternalAbort = () => {
+          abortedByCaller = true;
+          controller.abort();
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        };
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }));
+    }
+    const r = await Promise.race(races);
+    return await okJson(r);
+  } catch (e) {
+    if (abortedByCaller) {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
+    if (timedOut) throw new TypeError('request timeout');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    if (signal && onExternalAbort) signal.removeEventListener('abort', onExternalAbort);
+  }
 }
 
 const enc = encodeURIComponent;
