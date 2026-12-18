@@ -29,6 +29,18 @@ const state = {
   bootTimer: null,
 };
 
+let pendingSession = null;
+{
+  const params = new URLSearchParams(location.search);
+  if (params.has('session')) {
+    const name = params.get('session');
+    if (name) pendingSession = name;
+    params.delete('session');
+    const qs = params.toString();
+    history.replaceState(history.state, '', location.pathname + (qs ? `?${qs}` : '') + location.hash);
+  }
+}
+
 /* ------------------------------------------------------------------ views */
 
 function showView(id) {
@@ -284,6 +296,20 @@ async function boot() {
   ensureTerm();
   onStatus('connected');
   $('banner').classList.add('hidden');
+  const wanted = pendingSession;
+  pendingSession = null;
+  if (wanted !== null) {
+    if (list.some((s) => s.name === wanted)) {
+      attach(wanted);
+    } else {
+      state.current = null;
+      setHeaderSession(null);
+      updateEmpty();
+      setNotice(`找不到 session「${wanted}」`);
+      openDrawer();
+    }
+    return;
+  }
   const last = lsGet(LAST_KEY);
   if (last !== null && list.some((s) => s.name === last)) {
     attach(last);

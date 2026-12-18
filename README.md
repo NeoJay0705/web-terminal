@@ -32,6 +32,7 @@ go build -o web-terminal ./cmd/web-terminal
 
 瀏覽器開啟 `https://<machine>.<tailnet>.ts.net:8443`（`<machine>.<tailnet>.ts.net` 為本機的 MagicDNS 名稱），輸入密碼。
 登入後該裝置記住 30 天。
+網址加上 `?session=<名稱>` 可直接進入指定 tmux session（若尚未登入，會在登入後自動進入）。
 
 其他旗標：`--tailscaled-socket <path>`（預設 `/run/tailscale/tailscaled.sock`）、`--tmux-socket <name>`
 （預設使用 tmux 預設 socket，與家裡共用；測試時用來隔離）、`--agy <path>`（語音輸入用的 agy，見下）。
