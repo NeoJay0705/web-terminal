@@ -127,7 +127,7 @@ const readLines = (file) => readFileSync(file, 'utf8').split('\n').filter(Boolea
 const fakeEvents = () => readLines(process.env.WT_E2E_FAKE_AGY_EVENTS).map((l) => JSON.parse(l));
 const fakeCleaned = () => readLines(process.env.WT_E2E_FAKE_AGY_CLEAN_LOG);
 
-test('V9 + V9b + VV5 desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter, V5a-d', async ({ playwright }) => {
+test('V9 + V9b + VV5 desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter, V5a-e', async ({ playwright }) => {
   // Chrome fake microphone: auto-grant the prompt, capture from a generated WAV (see global-setup.mjs).
   micBrowser = await playwright.chromium.launch({
     args: [
@@ -299,6 +299,7 @@ test('V9 + V9b + VV5 desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter, V
   const micBtn = page.locator('#micBtn');
   const cin = page.locator('#cin');
   const voiceStatus = page.locator('#voiceStatus');
+  const VOICE_URL_RE = /\/api\/voice\/transcribe(\?|$)/; // the client now sends ?sens=<value>
   const stopRecording = async () => {
     await expect(voiceStatus).toContainText('錄音中'); // worklet loaded under the CSP, recording started
     await sleep(2000);
@@ -343,7 +344,7 @@ test('V9 + V9b + VV5 desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter, V
   await test.step('V5c. first POST fails (502) -> 辨識失敗 + 重試 -> retry body byte-identical -> text appended', async () => {
     const bodies = [];
     let n = 0;
-    await page.route('**/api/voice/transcribe', async (route) => {
+    await page.route(VOICE_URL_RE, async (route) => {
       bodies.push(route.request().postDataBuffer());
       if (n++ === 0) {
         await route.fulfill({ status: 502, contentType: 'application/json', body: '{"error":"failed"}' });
@@ -364,10 +365,58 @@ test('V9 + V9b + VV5 desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter, V
     expect(bodies[0]).not.toBeNull();
     expect(bodies[0].length).toBeGreaterThan(44);
     expect(Buffer.compare(bodies[0], bodies[1]), 'retry body is byte-identical').toBe(0);
-    await page.unroute('**/api/voice/transcribe');
+    await page.unroute(VOICE_URL_RE);
     // the failed attempt never reached agy: exactly one more session, cleaned too
     await expect.poll(() => fakeCleaned().length).toBe(2);
     expect(fakeEvents().filter((e) => e.ev === 'session/new')).toHaveLength(2);
+  });
+
+  await test.step('V5e. recording shows 安靜 countdown + #voiceSens (中); click -> 低; POST has sens=low; after reload still 低', async () => {
+    const voiceSens = page.locator('#voiceSens');
+    const voiceMsg = page.locator('#voiceMsg');
+    await page.evaluate(() => { try { localStorage.removeItem('wt.voice.sens'); } catch { /* ignore */ } });
+    await cin.fill('');
+    await expect(voiceSens).toBeHidden(); // only shown while recording
+    await micBtn.click();
+    await expect(voiceStatus).toContainText('錄音中');
+    await expect(voiceMsg).toContainText('安靜');
+    await expect(voiceMsg).toContainText(/安靜 \d+ 秒後自動停止/);
+    await expect(voiceSens).toBeVisible();
+    await expect(voiceSens).toHaveText('靈敏度：中');
+    expect(await voiceSens.getAttribute('type')).toBe('button');
+    await voiceSens.click();
+    await expect(voiceSens).toHaveText('靈敏度：低');
+    expect(await page.evaluate(() => localStorage.getItem('wt.voice.sens'))).toBe('low');
+    await sleep(1500);
+    const reqP = page.waitForRequest((r) => r.method() === 'POST' && VOICE_URL_RE.test(r.url()));
+    await micBtn.click();
+    const req = await reqP;
+    expect(req.url()).toContain('sens=low');
+    // tone is loud (~-20 dBFS): accept either a transcription or 沒有偵測到說話, but never an error state
+    await expect(voiceStatus).not.toContainText('辨識失敗');
+    await expect(micBtn).toBeEnabled();
+    await expect(voiceSens).toBeHidden();
+    await expect(voiceStatus).not.toContainText('辨識失敗');
+
+    // the choice survives a reload
+    await page.reload();
+    if (await page.locator('#login').isVisible()) await login(page, PASSWORD());
+    await expect(page.locator('#app')).toBeVisible();
+    await expect(page.locator('#pq')).toHaveText('PQ-TLS'); // boot finished
+    await expect(micBtn).toBeVisible();
+    await micBtn.click();
+    await expect(voiceStatus).toContainText('錄音中');
+    await expect(voiceSens).toHaveText('靈敏度：低');
+    await sleep(1000);
+    const reqP2 = page.waitForRequest((r) => r.method() === 'POST' && VOICE_URL_RE.test(r.url()));
+    await micBtn.click();
+    expect((await reqP2).url()).toContain('sens=low');
+    await expect(micBtn).toBeEnabled();
+    await expect(voiceStatus).not.toContainText('辨識失敗');
+
+    // restore default so later steps / reruns start from 中
+    await page.evaluate(() => { try { localStorage.setItem('wt.voice.sens', 'normal'); } catch { /* ignore */ } });
+    await cin.fill('');
   });
 
   await test.step('V5d. /api/me with voice:false on a fresh load -> #micBtn not visible', async () => {

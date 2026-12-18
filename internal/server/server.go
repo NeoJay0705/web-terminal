@@ -20,6 +20,7 @@ import (
 	"web-terminal/internal/auth"
 	"web-terminal/internal/tlsgate"
 	"web-terminal/internal/tmux"
+	"web-terminal/internal/voice"
 )
 
 func init() {
@@ -52,7 +53,7 @@ type Options struct {
 // Voice turns a 16 kHz mono 16-bit WAV file into text. Errors are classified
 // with the sentinel errors of package voice.
 type Voice interface {
-	Transcribe(ctx context.Context, wav []byte) (string, error)
+	Transcribe(ctx context.Context, wav []byte, sens voice.Sensitivity) (string, error)
 }
 
 type attachKey struct {

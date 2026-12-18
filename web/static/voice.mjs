@@ -4,7 +4,16 @@
 import { ApiError, isAuthError } from './api.mjs';
 
 export const TARGET_SAMPLE_RATE = 16000;
-export const VOICE_DB_THRESHOLD = -42;
+export const FRAME_MS = 20;
+export const BACKGROUND_WINDOW_MS = 10000;
+export const VOICE_RUN_FRAMES = 2;
+export const SENS_STORAGE_KEY = 'wt.voice.sens';
+export const SENS_ORDER = ['high', 'normal', 'low'];
+export const SENS_PARAMS = {
+  high: { label: '高', minThresh: -50, margin: 6, floorCap: -40 },
+  normal: { label: '中', minThresh: -42, margin: 10, floorCap: -35 },
+  low: { label: '低', minThresh: -32, margin: 10, floorCap: -30 },
+};
 export const SILENCE_STOP_MS = 30000;
 export const MAX_RECORD_MS = 120000;
 export const NO_SPEECH_HIDE_MS = 3000;
@@ -96,44 +105,167 @@ export function rmsDb(samples) {
   return 20 * Math.log10(Math.max(rms, 1e-6));
 }
 
+export function normalizeSens(v) {
+  return typeof v === 'string' && Object.prototype.hasOwnProperty.call(SENS_PARAMS, v)
+    ? v : 'normal';
+}
+
+export function nextSens(v) {
+  const i = SENS_ORDER.indexOf(normalizeSens(v));
+  return SENS_ORDER[(i + 1) % SENS_ORDER.length];
+}
+
+export function sensLabel(v) {
+  return SENS_PARAMS[normalizeSens(v)].label;
+}
+
+export function voiceTranscribeUrl(sens) {
+  return `/api/voice/transcribe?sens=${encodeURIComponent(normalizeSens(sens))}`;
+}
+
+function defaultStorage() {
+  try { return globalThis.localStorage || null; } catch { return null; }
+}
+
+// Read / write persisted sensitivity. Never throws; failures fall back to 'normal'.
+export function loadSensitivity(storage) {
+  try {
+    const st = storage === undefined ? defaultStorage() : storage;
+    if (!st) return 'normal';
+    return normalizeSens(st.getItem(SENS_STORAGE_KEY));
+  } catch {
+    return 'normal';
+  }
+}
+
+export function saveSensitivity(storage, sens) {
+  try {
+    const st = storage === undefined ? defaultStorage() : storage;
+    if (st) st.setItem(SENS_STORAGE_KEY, normalizeSens(sens));
+  } catch { /* ignore */ }
+}
+
+// Percentile (linear interpolation) of an ascending-sorted array.
+function percentileSorted(sorted, p) {
+  const n = sorted.length;
+  if (n === 0) return -120;
+  const pos = (p / 100) * (n - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(lo + 1, n - 1);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+// Adaptive voice-activity / silence detector (design §9.1, §9.3).
+// 20 ms frames; background = 10th percentile of the last 10 s of frame dBFS;
+// thresh = max(minThresh, min(background, floorCap) + margin);
+// >= 2 consecutive frames >= thresh count as voice. Start counts as voice.
 export class SilenceTracker {
   constructor({
     now = () => Date.now(),
-    thresholdDb = VOICE_DB_THRESHOLD,
+    sampleRate = 48000,
+    sensitivity = 'normal',
     silenceMs = SILENCE_STOP_MS,
     maxMs = MAX_RECORD_MS,
   } = {}) {
     this._now = now;
-    this._thresholdDb = thresholdDb;
     this._silenceMs = silenceMs;
     this._maxMs = maxMs;
-    const t = this._now();
-    this.startedAt = t;
-    this.lastVoiceAt = t;
+    this._sens = normalizeSens(sensitivity);
+    this._ringSize = Math.round(BACKGROUND_WINDOW_MS / FRAME_MS);
+    this._ring = new Float64Array(this._ringSize);
+    this._ringCount = 0;
+    this._ringHead = 0;
+    this._setRate(sampleRate);
+    this._run = 0;
+    this.lastThreshDb = null;
+    this.reset();
+  }
+
+  _setRate(rate) {
+    this._rate = rate > 0 ? rate : 48000;
+    this._frameLen = Math.max(1, Math.round((this._rate * FRAME_MS) / 1000));
+    this._sumSq = 0;
+    this._n = 0;
+  }
+
+  get sensitivity() {
+    return this._sens;
+  }
+
+  // Applies immediately to the next frame; does not touch lastVoiceAt.
+  setSensitivity(s) {
+    this._sens = normalizeSens(s);
   }
 
   reset() {
     const t = this._now();
     this.startedAt = t;
     this.lastVoiceAt = t;
+    this._ringCount = 0;
+    this._ringHead = 0;
+    this._run = 0;
+    this._sumSq = 0;
+    this._n = 0;
   }
 
-  feed(samples) {
-    if (rmsDb(samples) >= this._thresholdDb) {
-      this.lastVoiceAt = this._now();
-      return true;
+  // Current threshold (dBFS) for the current sensitivity and background window.
+  thresholdDb() {
+    const p = SENS_PARAMS[this._sens];
+    if (this._ringCount === 0) return p.minThresh;
+    const sorted = Array.from(this._ring.subarray(0, this._ringCount)).sort((x, y) => x - y);
+    const bg = percentileSorted(sorted, 10);
+    return Math.max(p.minThresh, Math.min(bg, p.floorCap) + p.margin);
+  }
+
+  _pushFrame(db) {
+    this._ring[this._ringHead] = db;
+    this._ringHead = (this._ringHead + 1) % this._ringSize;
+    if (this._ringCount < this._ringSize) this._ringCount++;
+  }
+
+  // Feed one Float32Array chunk; sampleRate optional (AudioContext rate).
+  // Returns true if this chunk completed a voiced frame run.
+  feed(samples, sampleRate) {
+    if (!samples || samples.length === 0) return false;
+    if (sampleRate > 0 && sampleRate !== this._rate) this._setRate(sampleRate);
+    let voiced = false;
+    for (let i = 0; i < samples.length; i++) {
+      const v = samples[i];
+      this._sumSq += v * v;
+      if (++this._n < this._frameLen) continue;
+      const db = 10 * Math.log10(Math.max(this._sumSq / this._n, 1e-12));
+      this._sumSq = 0;
+      this._n = 0;
+      this._pushFrame(db);
+      const thresh = this.thresholdDb();
+      this.lastThreshDb = thresh;
+      if (db >= thresh) {
+        this._run++;
+        if (this._run >= VOICE_RUN_FRAMES) {
+          this.lastVoiceAt = this._now();
+          voiced = true;
+        }
+      } else {
+        this._run = 0;
+      }
     }
-    return false;
+    return voiced;
   }
 
-  elapsedMs() {
-    return Math.max(0, this._now() - this.startedAt);
+  elapsedMs(now = this._now()) {
+    return Math.max(0, now - this.startedAt);
   }
 
-  check() {
-    const t = this._now();
-    if (t - this.startedAt >= this._maxMs) return 'max';
-    if (t - this.lastVoiceAt >= this._silenceMs) return 'silence';
+  // Seconds left before auto stop: ceil(30 - silence seconds), never below 0.
+  remainingSilenceSec(now = this._now()) {
+    const left = this._silenceMs - (now - this.lastVoiceAt);
+    return Math.max(0, Math.ceil(left / 1000));
+  }
+
+  // 'max' at maxMs since start, 'silence' when silence >= silenceMs, else null.
+  shouldStop(now = this._now()) {
+    if (now - this.startedAt >= this._maxMs) return 'max';
+    if (now - this.lastVoiceAt >= this._silenceMs) return 'silence';
     return null;
   }
 }
@@ -270,7 +402,7 @@ export function createBrowserRecorder({ onAudio, onTrackEnded } = {}) {
           if (aborted) return;
           const samples = e.data instanceof Float32Array ? e.data : new Float32Array(e.data);
           chunks.push(samples);
-          if (onAudio) onAudio(samples);
+          if (onAudio) onAudio(samples, ctx.sampleRate);
         };
         source.connect(node);
         node.connect(ctx.destination);
@@ -321,7 +453,10 @@ export class VoiceController {
     onStatus = () => {},
     onTranscript = () => {},
     onAuthLost = () => {},
+    storage,
   } = {}) {
+    this._storage = storage;
+    this._sens = 'normal';
     this._recorderFactory = recorderFactory;
     this._postAudio = postAudio;
     this._now = now;
@@ -343,6 +478,11 @@ export class VoiceController {
     this._hideTimer = null;
     this._abortCtrl = null;
     this._keptWav = null;
+    this._keptSens = 'normal';
+  }
+
+  get sensitivity() {
+    return this._sens;
   }
 
   get hasKeptWav() {
@@ -399,6 +539,7 @@ export class VoiceController {
     const gen = ++this._gen;
     this._starting = true;
     this._keptWav = null;
+    this._sens = loadSensitivity(this._storage);
     this._clearTick();
     this._hideStatus();
 
@@ -406,9 +547,9 @@ export class VoiceController {
     let rec;
     try {
       rec = this._recorderFactory({
-        onAudio: (samples) => {
+        onAudio: (samples, sampleRate) => {
           if (this._gen === gen && this.state === 'recording' && this._tracker) {
-            this._tracker.feed(samples);
+            this._tracker.feed(samples, sampleRate);
           }
         },
         onTrackEnded: () => {
@@ -443,7 +584,7 @@ export class VoiceController {
           return;
         }
         this._starting = false;
-        this._tracker = new SilenceTracker({ now: this._now });
+        this._tracker = new SilenceTracker({ now: this._now, sensitivity: this._sens });
         this._setState('recording');
         this._updateRecordingStatus();
         if (trackEnded) {
@@ -452,7 +593,7 @@ export class VoiceController {
         }
         this._tickTimer = this._setInterval(() => {
           if (this._gen !== gen || this.state !== 'recording') return;
-          const stopReason = this._tracker.check();
+          const stopReason = this._tracker.shouldStop();
           if (stopReason !== null) {
             this._stopAndUpload(gen);
             return;
@@ -472,18 +613,33 @@ export class VoiceController {
   }
 
   _updateRecordingStatus() {
-    const elapsed = this._tracker ? this._tracker.elapsedMs() : 0;
+    const tr = this._tracker;
+    const elapsed = tr ? tr.elapsedMs() : 0;
+    const left = tr ? tr.remainingSilenceSec() : Math.ceil(SILENCE_STOP_MS / 1000);
     this._showStatus({
-      text: `● 錄音中 ${formatDuration(elapsed)}（30 秒無聲自動停止）`,
+      text: `● 錄音中 ${formatDuration(elapsed)}　安靜 ${left} 秒後自動停止`,
       retry: false,
       kind: 'recording',
+      sens: this._sens,
+      sensLabel: sensLabel(this._sens),
     });
+  }
+
+  // high -> normal -> low -> high; applies immediately, persists, no countdown reset.
+  cycleSensitivity() {
+    if (this.state !== 'recording' || !this._tracker) return this._sens;
+    this._sens = nextSens(this._sens);
+    this._tracker.setSensitivity(this._sens);
+    saveSensitivity(this._storage, this._sens);
+    this._updateRecordingStatus();
+    return this._sens;
   }
 
   async _stopAndUpload(gen) {
     if (this._gen !== gen || this.state !== 'recording') return;
     this._clearTick();
     const rec = this._recorder;
+    const sens = this._sens; // bound to the WAV at the moment of stop
     this._recorder = null;
     this._tracker = null;
     this._setState('busy');
@@ -499,7 +655,7 @@ export class VoiceController {
       return;
     }
     if (this._gen !== gen) return;
-    await this._upload(wav, gen);
+    await this._upload(wav, gen, sens);
   }
 
   retry() {
@@ -508,16 +664,17 @@ export class VoiceController {
     }
     const gen = ++this._gen;
     const wav = this._keptWav;
+    const sens = this._keptSens;
     this._setState('busy');
     this._showStatus({ text: '辨識中…', retry: false, kind: 'busy' });
-    return this._upload(wav, gen);
+    return this._upload(wav, gen, sens);
   }
 
-  async _upload(wav, gen) {
+  async _upload(wav, gen, sens) {
     const abortCtrl = new AbortController();
     this._abortCtrl = abortCtrl;
     try {
-      const res = await this._postAudio(wav, abortCtrl.signal);
+      const res = await this._postAudio(wav, abortCtrl.signal, sens);
       if (this._gen !== gen) return;
       this._abortCtrl = null;
       this._keptWav = null;
@@ -552,6 +709,7 @@ export class VoiceController {
         return;
       }
       this._keptWav = wav;
+      this._keptSens = sens;
       this._setState('idle');
       this._showStatus({
         text: `辨識失敗：${errorReason(err)}`,

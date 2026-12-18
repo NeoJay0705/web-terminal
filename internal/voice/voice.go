@@ -29,14 +29,14 @@ type Service struct {
 // NewService returns a Service that sends speech to backend.
 func NewService(backend Transcriber) *Service { return &Service{backend: backend} }
 
-// Transcribe parses wav, trims silence, and — only if speech is present —
-// asks the backend for a transcript.
-func (s *Service) Transcribe(ctx context.Context, wav []byte) (string, error) {
+// Transcribe parses wav, trims silence with sens, and — only if speech is
+// present — asks the backend for a transcript.
+func (s *Service) Transcribe(ctx context.Context, wav []byte, sens Sensitivity) (string, error) {
 	samples, err := ParseWAV(wav)
 	if err != nil {
 		return "", err
 	}
-	trimmed, speech := Trim(samples)
+	trimmed, speech := Trim(samples, sens)
 	if !speech {
 		return "", fmt.Errorf("%w: no speech detected", ErrNoSpeech)
 	}

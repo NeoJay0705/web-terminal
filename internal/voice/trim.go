@@ -1,11 +1,55 @@
 package voice
 
 import (
+	"fmt"
 	"math"
 	"sort"
 )
 
-// Trimmer parameters (see docs/design/20261218-1320-voice-input-design.md §2.2).
+// Sensitivity selects the silence-trimming aggressiveness for a single request.
+// The browser (web/static/voice.mjs SENS_PARAMS) uses the same table for its
+// auto-stop countdown; keep both in sync.
+type Sensitivity string
+
+const (
+	SensHigh   Sensitivity = "high"
+	SensNormal Sensitivity = "normal"
+	SensLow    Sensitivity = "low"
+)
+
+// ParseSensitivity parses a sensitivity query value. An empty string defaults
+// to SensNormal; any unknown value returns an error.
+func ParseSensitivity(s string) (Sensitivity, error) {
+	switch s {
+	case "", string(SensNormal):
+		return SensNormal, nil
+	case string(SensHigh):
+		return SensHigh, nil
+	case string(SensLow):
+		return SensLow, nil
+	default:
+		return "", fmt.Errorf("voice: unknown sensitivity %q", s)
+	}
+}
+
+type trimParams struct {
+	minThreshDB float64
+	marginDB    float64
+	floorCapDB  float64
+}
+
+func trimParamsFor(sens Sensitivity) trimParams {
+	switch sens {
+	case SensHigh:
+		return trimParams{minThreshDB: -50.0, marginDB: 6.0, floorCapDB: -40.0}
+	case SensLow:
+		return trimParams{minThreshDB: -32.0, marginDB: 10.0, floorCapDB: -30.0}
+	default:
+		return trimParams{minThreshDB: -42.0, marginDB: 10.0, floorCapDB: -35.0}
+	}
+}
+
+// Trimmer parameters shared by all sensitivities.
 const (
 	frameLen       = SampleRate * 20 / 1000  // 20 ms
 	minBurstFrames = 2                       // < 40 ms is a click
@@ -14,14 +58,12 @@ const (
 	edgePad        = SampleRate * 200 / 1000 // 200 ms
 	pausePad       = SampleRate * 150 / 1000 // 150 ms each side of a shortened pause
 	crossfade      = SampleRate * 5 / 1000   // 5 ms
-	minThreshDB    = -42.0
-	maxFloorDB     = -35.0
-	marginDB       = 10.0
 )
 
-// Trim removes long silences. It returns the trimmed audio and whether any
-// speech was detected; when speech is false, out is nil.
-func Trim(in []int16) (out []int16, speech bool) {
+// Trim removes long silences using the threshold parameters for sens (empty or
+// unknown values default to SensNormal). It returns the trimmed audio and
+// whether any speech was detected; when speech is false, out is nil.
+func Trim(in []int16, sens Sensitivity) (out []int16, speech bool) {
 	n := len(in)
 	nFrames := n / frameLen
 	if nFrames == 0 {
@@ -39,8 +81,9 @@ func Trim(in []int16) (out []int16, speech bool) {
 		db[f] = 20 * math.Log10(math.Max(rms, 1e-6))
 	}
 
-	floor := math.Min(percentile(db, 10), maxFloorDB)
-	thresh := math.Max(minThreshDB, floor+marginDB)
+	p := trimParamsFor(sens)
+	floor := math.Min(percentile(db, 10), p.floorCapDB)
+	thresh := math.Max(p.minThreshDB, floor+p.marginDB)
 
 	// Active runs, dropping bursts shorter than minBurstFrames.
 	type run struct{ s, e int } // frame indices, [s, e)

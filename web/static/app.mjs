@@ -7,7 +7,7 @@ import {
   ScrollAccumulator, TouchScroller, feedWheel, keySequence, shiftEnterHandler, submitCompose,
 } from './input.mjs';
 import {
-  VoiceController, appendText, createBrowserRecorder, voiceSupported,
+  VoiceController, appendText, createBrowserRecorder, voiceSupported, voiceTranscribeUrl,
 } from './voice.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -484,11 +484,12 @@ function setupCompose() {
   noFocus($('sendBtn')); // keep focus in the textarea; click still submits the form
   $('micBtn').addEventListener('click', () => { voice.toggle(); });
   $('voiceRetry').addEventListener('click', () => { voice.retry(); });
+  $('voiceSens').addEventListener('click', () => { voice.cycleSensitivity(); });
 }
 
 const voice = new VoiceController({
   recorderFactory: createBrowserRecorder,
-  postAudio: (blob, signal) => postAudio('/api/voice/transcribe', blob, undefined, signal),
+  postAudio: (blob, signal, sens) => postAudio(voiceTranscribeUrl(sens), blob, undefined, signal),
   onState: (s) => {
     const btn = $('micBtn');
     btn.classList.toggle('recording', s === 'recording');
@@ -502,6 +503,9 @@ const voice = new VoiceController({
     const bar = $('voiceStatus');
     const msg = $('voiceMsg');
     const retry = $('voiceRetry');
+    const sensBtn = $('voiceSens');
+    sensBtn.hidden = !(st && st.kind === 'recording');
+    if (st && st.kind === 'recording') sensBtn.textContent = `靈敏度：${st.sensLabel}`;
     if (!st) {
       bar.hidden = true;
       msg.textContent = '';

@@ -157,13 +157,13 @@ func TestVV2NormalFlowOrderAndParams(t *testing.T) {
 
 	input := EncodeWAV(cat(silence(2000), tone(1000, -20), silence(2000)))
 	samples, _ := ParseWAV(input)
-	trimmed, _ := Trim(samples)
+	trimmed, _ := Trim(samples, SensNormal)
 	wantWAV := EncodeWAV(trimmed)
 	if len(wantWAV) >= len(input) {
 		t.Fatal("test setup: trimming should shorten the audio")
 	}
 
-	got, err := svc.Transcribe(context.Background(), input)
+	got, err := svc.Transcribe(context.Background(), input, SensNormal)
 	if err != nil || got != "你好 world" {
 		t.Fatalf("Transcribe = %q, %v", got, err)
 	}

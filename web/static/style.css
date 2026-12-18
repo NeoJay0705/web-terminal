@@ -60,6 +60,7 @@ header .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-ove
 #voiceStatus.recording { color: #ff9d9d; }
 #voiceStatus.error { background: #4a1f1f; color: #ff9d9d; }
 #voiceMsg { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#voiceSens { flex: 0 0 auto; padding: 3px 10px; font-size: 13px; }
 #voiceRetry { flex: 0 0 auto; padding: 3px 10px; font-size: 13px; }
 
 #compose { flex: 0 0 auto; display: flex; gap: 6px; padding: 6px; background: var(--panel);

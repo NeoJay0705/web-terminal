@@ -45,7 +45,31 @@ func (f *fakeWorker) callCount() int {
 // errVoice is a server.Voice returning a fixed error (bypasses Service).
 type errVoice struct{ err error }
 
-func (e errVoice) Transcribe(context.Context, []byte) (string, error) { return "", e.err }
+func (e errVoice) Transcribe(context.Context, []byte, voice.Sensitivity) (string, error) {
+	return "", e.err
+}
+
+// recordingVoice records calls and the sensitivity passed to server.Voice.
+type recordingVoice struct {
+	mu       sync.Mutex
+	calls    int
+	lastSens voice.Sensitivity
+	text     string
+}
+
+func (r *recordingVoice) Transcribe(_ context.Context, _ []byte, sens voice.Sensitivity) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	r.lastSens = sens
+	return r.text, nil
+}
+
+func (r *recordingVoice) snapshot() (int, voice.Sensitivity) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls, r.lastSens
+}
 
 func toneWAV(seconds float64) []byte {
 	n := int(seconds * voice.SampleRate)
@@ -74,7 +98,16 @@ func loginCookie(t *testing.T, h *testHarness, pw string) *http.Cookie {
 
 func postVoice(t *testing.T, h *testHarness, cookie *http.Cookie, origin string, body []byte) (int, string) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, h.baseURL+"/api/voice/transcribe", bytes.NewReader(body))
+	return postVoiceQuery(t, h, cookie, origin, "", body)
+}
+
+func postVoiceQuery(t *testing.T, h *testHarness, cookie *http.Cookie, origin, query string, body []byte) (int, string) {
+	t.Helper()
+	u := h.baseURL + "/api/voice/transcribe"
+	if query != "" {
+		u += "?" + query
+	}
+	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,5 +302,51 @@ func TestVV3MeReportsVoice(t *testing.T) {
 				t.Fatalf("disabled voice route answered %d", code)
 			}
 		}
+	}
+}
+
+func TestVV3cVoiceSensitivity(t *testing.T) {
+	const pw = "correct-horse-battery"
+	rv := &recordingVoice{text: "ok"}
+	h := startTestServerVoice(t, pw, rv)
+	cookie := loginCookie(t, h, pw)
+	wav := toneWAV(1)
+
+	valid := []struct {
+		name  string
+		query string
+		want  voice.Sensitivity
+	}{
+		{"missing sens defaults to normal", "", voice.SensNormal},
+		{"empty sens defaults to normal", "sens=", voice.SensNormal},
+		{"explicit normal", "sens=normal", voice.SensNormal},
+		{"high", "sens=high", voice.SensHigh},
+		{"low", "sens=low", voice.SensLow},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			before, _ := rv.snapshot()
+			code, body := postVoiceQuery(t, h, cookie, h.origin, tc.query, wav)
+			if code != http.StatusOK || body != `{"text":"ok"}` {
+				t.Fatalf("got %d %s", code, body)
+			}
+			calls, got := rv.snapshot()
+			if calls != before+1 || got != tc.want {
+				t.Fatalf("calls=%d (want %d), sens=%q (want %q)", calls, before+1, got, tc.want)
+			}
+		})
+	}
+
+	for _, bad := range []string{"sens=bogus", "sens=HIGH", "sens=medium"} {
+		t.Run("invalid "+bad, func(t *testing.T) {
+			before, _ := rv.snapshot()
+			code, body := postVoiceQuery(t, h, cookie, h.origin, bad, wav)
+			if code != http.StatusBadRequest || body != `{"error":"bad_request"}` {
+				t.Fatalf("got %d %s, want 400 bad_request", code, body)
+			}
+			if calls, _ := rv.snapshot(); calls != before {
+				t.Fatalf("voice called on invalid sens (%d -> %d)", before, calls)
+			}
+		})
 	}
 }

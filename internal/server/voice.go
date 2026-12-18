@@ -15,6 +15,12 @@ import (
 const voiceRequestTimeout = 30 * time.Second
 
 func (s *Server) handleVoiceTranscribe(w http.ResponseWriter, r *http.Request) {
+	sens, err := voice.ParseSensitivity(r.URL.Query().Get("sens"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_request"})
+		return
+	}
+
 	wav, err := io.ReadAll(r.Body)
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -29,7 +35,7 @@ func (s *Server) handleVoiceTranscribe(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), voiceRequestTimeout)
 	defer cancel()
 	t0 := time.Now()
-	text, err := s.voice.Transcribe(ctx, wav)
+	text, err := s.voice.Transcribe(ctx, wav, sens)
 	if err != nil {
 		status, code := voiceError(err)
 		// Log only the duration and the error class, never audio or text.

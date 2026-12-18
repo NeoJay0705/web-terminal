@@ -4,6 +4,7 @@ import { ApiError, VOICE_TIMEOUT_MS, postAudio } from '../static/api.mjs';
 import {
   MAX_RECORD_MS,
   NO_SPEECH_HIDE_MS,
+  SENS_STORAGE_KEY,
   SILENCE_STOP_MS,
   SilenceTracker,
   VoiceController,
@@ -12,7 +13,11 @@ import {
   downsampleTo16k,
   encodeWav,
   formatDuration,
+  loadSensitivity,
+  nextSens,
   rmsDb,
+  saveSensitivity,
+  voiceTranscribeUrl,
 } from '../static/voice.mjs';
 
 // ---- downsampleTo16k -------------------------------------------------------
@@ -108,61 +113,241 @@ test('encodeWav: writes valid 16 kHz mono 16-bit PCM RIFF/WAVE', () => {
   }
 });
 
-// ---- rmsDb & SilenceTracker ------------------------------------------------
+// ---- rmsDb ------------------------------------------------
 
 test('rmsDb computes expected dBFS values', () => {
   assert.equal(rmsDb(new Float32Array(128)), -120);
   assert.ok(Math.abs(rmsDb(new Float32Array([1, -1, 1, -1])) - 0) < 1e-6);
-  // 0.01 -> -40 dBFS (>= -42); 0.005 -> -46.02 dBFS (< -42)
-  assert.ok(rmsDb(new Float32Array([0.01, -0.01])) >= -42);
-  assert.ok(rmsDb(new Float32Array([0.005, -0.005])) < -42);
+  assert.ok(Math.abs(rmsDb(new Float32Array([0.01, -0.01])) - -40) < 1e-6);
+  assert.ok(Math.abs(rmsDb(new Float32Array([0.005, -0.005])) - -46.0206) < 1e-3);
 });
 
-test('SilenceTracker: no stop at 29.999 s silence, silence at 30 s, voice resets, max at 120 s', () => {
-  let now = 1000;
-  const tracker = new SilenceTracker({ now: () => now });
-  const quiet = new Float32Array(128).fill(0.001); // -60 dBFS
-  const voice = new Float32Array(128).fill(0.05);  // -26 dBFS
+// ---- adaptive SilenceTracker (VV4c) ----------------------------------------
 
-  // 29.999 s of silence -> no stop
-  now = 1000 + SILENCE_STOP_MS - 1;
-  assert.equal(tracker.feed(quiet), false);
-  assert.equal(tracker.check(), null);
+const RATE = 48000;
+const FRAME = RATE / 50; // 20 ms = 960 samples
 
-  // 30.000 s of silence -> 'silence'
-  now = 1000 + SILENCE_STOP_MS;
-  assert.equal(tracker.check(), 'silence');
+// One 20 ms frame of constant-amplitude samples at the given dBFS.
+function frameAt(db) {
+  return new Float32Array(FRAME).fill(10 ** (db / 20));
+}
 
-  // Reset and verify voice resets the 30 s window.
-  now = 10000;
-  tracker.reset();
-  now = 10000 + 25000;
-  assert.equal(tracker.feed(voice), true);
-  assert.equal(tracker.check(), null);
+// Drives a tracker with a fake clock: feeds one 20 ms frame per 20 ms of fake time.
+function makeSim(opts = {}) {
+  let now = 0;
+  const tr = new SilenceTracker({ now: () => now, sampleRate: RATE, ...opts });
+  return {
+    tr,
+    get now() { return now; },
+    // frames: function (frameIndex) -> dBFS; runs for ms of fake time
+    run(ms, dbFn) {
+      const n = Math.round(ms / 20);
+      for (let i = 0; i < n; i++) {
+        now += 20;
+        tr.feed(frameAt(dbFn(i)), RATE);
+      }
+    },
+    setNow(t) { now = t; },
+  };
+}
 
-  // 29.999 s after voice -> still null
-  now = 35000 + SILENCE_STOP_MS - 1;
-  assert.equal(tracker.check(), null);
+// Old fixed -42 dBFS logic, for the regression comparison.
+function oldFixedStops(noiseDb, ms) {
+  return noiseDb < -42 && ms >= SILENCE_STOP_MS;
+}
 
-  // 30.000 s after voice -> 'silence'
-  now = 35000 + SILENCE_STOP_MS;
-  assert.equal(tracker.check(), 'silence');
+test('SilenceTracker: steady -38 dBFS noise at normal stops with silence at 30 s (field bug)', () => {
+  const sim = makeSim();
+  // Frame boundaries are at 20 ms; feed noise for 29.98 s.
+  sim.run(29980, () => -38);
+  assert.equal(sim.tr.shouldStop(), null);
+  assert.equal(sim.tr.remainingSilenceSec(), 1);
+  sim.run(20, () => -38);
+  assert.equal(sim.now, 30000);
+  assert.equal(sim.tr.shouldStop(), 'silence');
+  assert.equal(sim.tr.remainingSilenceSec(), 0);
+  // The old fixed -42 rule treats -38 as voice, so it would never stop on this noise.
+  assert.ok(rmsDb(frameAt(-38)) >= -42);
+  assert.equal(oldFixedStops(-38, 30000), false);
+});
 
-  // Continuous voice still stops at 120 s with 'max'.
-  now = 0;
-  tracker.reset();
-  for (let t = 5000; t < MAX_RECORD_MS; t += 5000) {
-    now = t;
-    assert.equal(tracker.feed(voice), true);
-    assert.equal(tracker.check(), null);
+test('SilenceTracker: start counts as voice; no stop before 30 s of quiet', () => {
+  const sim = makeSim();
+  assert.equal(sim.tr.remainingSilenceSec(), 30);
+  sim.run(29980, () => -80);
+  assert.equal(sim.tr.shouldStop(), null);
+  assert.equal(sim.tr.remainingSilenceSec(), 1);
+  sim.run(20, () => -80);
+  assert.equal(sim.tr.shouldStop(), 'silence');
+});
+
+test('SilenceTracker: voice resets countdown; remainingSilenceSec values', () => {
+  const sim = makeSim();
+  sim.run(10000, () => -60);
+  assert.equal(sim.tr.remainingSilenceSec(), 20);
+  assert.equal(sim.tr.remainingSilenceSec(sim.now + 500), 20); // ceil(19.5)
+  assert.equal(sim.tr.remainingSilenceSec(sim.now + 1000), 19);
+  // 2 consecutive loud frames (-20 dBFS) -> voice
+  sim.run(40, () => -20);
+  assert.equal(sim.tr.lastVoiceAt, sim.now);
+  assert.equal(sim.tr.remainingSilenceSec(), 30);
+  sim.run(5000, () => -60);
+  assert.equal(sim.tr.remainingSilenceSec(), 25);
+  assert.equal(sim.tr.remainingSilenceSec(sim.now + 100000), 0);
+  assert.equal(sim.tr.shouldStop(sim.now + 24999), null);
+  assert.equal(sim.tr.shouldStop(sim.now + 25000), 'silence');
+});
+
+test('SilenceTracker: a single loud frame is not voice (needs 2 consecutive)', () => {
+  const sim = makeSim();
+  sim.run(5000, () => -60);
+  const before = sim.tr.lastVoiceAt;
+  // alternate loud / quiet: never 2 in a row
+  sim.run(2000, (i) => (i % 2 === 0 ? -20 : -60));
+  assert.equal(sim.tr.lastVoiceAt, before);
+  sim.run(40, () => -20);
+  assert.equal(sim.tr.lastVoiceAt, sim.now);
+});
+
+test('SilenceTracker: partial frames carry over across chunks', () => {
+  const sim = makeSim();
+  sim.run(5000, () => -60);
+  const before = sim.tr.lastVoiceAt;
+  // Two loud frames delivered as 7 chunks of 480 samples (3360 < 2*960=1920? use 4 chunks)
+  const loud = new Float32Array(480).fill(10 ** (-20 / 20));
+  sim.setNow(sim.now + 100);
+  for (let i = 0; i < 3; i++) sim.tr.feed(loud, RATE); // 1440 samples: 1 frame + partial
+  assert.equal(sim.tr.lastVoiceAt, before);
+  sim.tr.feed(loud, RATE); // 1920 samples = 2 frames
+  assert.equal(sim.tr.lastVoiceAt, sim.now);
+});
+
+test('SilenceTracker: background window is the last 10 s only', () => {
+  const sim = makeSim();
+  sim.run(10000, () => -30); // loud background -> floorCap -35 => thresh -25
+  assert.ok(Math.abs(sim.tr.thresholdDb() - -25) < 1e-6);
+  sim.run(10000, () => -70); // loud period leaves the window
+  assert.ok(Math.abs(sim.tr.thresholdDb() - -42) < 1e-6); // clamped to minThresh
+});
+
+test('SilenceTracker: sensitivity levels on synthetic frames', () => {
+  // -46 dBFS bursts over -60 background: high = voice, normal = not.
+  function burstsAt(sens, burstDb) {
+    const sim = makeSim({ sensitivity: sens });
+    // 2 s background, then 100 ms bursts every 500 ms
+    sim.run(2000, () => -60);
+    const base = sim.tr.lastVoiceAt;
+    for (let k = 0; k < 10; k++) {
+      sim.run(100, () => burstDb);
+      sim.run(400, () => -60);
+    }
+    return sim.tr.lastVoiceAt !== base;
   }
-  now = MAX_RECORD_MS - 1;
-  assert.equal(tracker.feed(voice), true);
-  assert.equal(tracker.check(), null);
+  assert.equal(burstsAt('high', -46), true);
+  assert.equal(burstsAt('normal', -46), false);
+  // -36 dBFS intermittent loud (e.g. TV) over -60: low = not voice, normal = voice.
+  assert.equal(burstsAt('low', -36), false);
+  assert.equal(burstsAt('normal', -36), true);
+  // Near speech (-18 dBFS) is voice at every level.
+  for (const sens of ['high', 'normal', 'low']) {
+    assert.equal(burstsAt(sens, -18), true, sens);
+  }
+});
 
-  now = MAX_RECORD_MS;
-  assert.equal(tracker.feed(voice), true);
-  assert.equal(tracker.check(), 'max');
+test('SilenceTracker: setSensitivity changes the threshold immediately, countdown not reset', () => {
+  const sim = makeSim({ sensitivity: 'normal' });
+  sim.run(3000, () => -60);
+  assert.ok(Math.abs(sim.tr.thresholdDb() - -42) < 1e-6);
+  const lv = sim.tr.lastVoiceAt;
+  const remaining = sim.tr.remainingSilenceSec();
+  sim.tr.setSensitivity('high');
+  assert.equal(sim.tr.sensitivity, 'high');
+  assert.ok(Math.abs(sim.tr.thresholdDb() - -50) < 1e-6);
+  sim.tr.setSensitivity('low');
+  assert.ok(Math.abs(sim.tr.thresholdDb() - -32) < 1e-6);
+  assert.equal(sim.tr.lastVoiceAt, lv);
+  assert.equal(sim.tr.remainingSilenceSec(), remaining);
+  // Effect on classification right away: -46 dBFS frames are voice at high, not at low.
+  sim.tr.setSensitivity('high');
+  sim.run(40, () => -46);
+  assert.equal(sim.tr.lastVoiceAt, sim.now);
+  const t = sim.now;
+  sim.tr.setSensitivity('low');
+  sim.run(1000, () => -46);
+  assert.equal(sim.tr.lastVoiceAt, t);
+});
+
+test('SilenceTracker: 120 s max wins even with continuous voice', () => {
+  const sim = makeSim();
+  sim.run(119980, () => -20);
+  assert.equal(sim.tr.shouldStop(), null);
+  sim.run(20, () => -20);
+  assert.equal(sim.now, MAX_RECORD_MS);
+  assert.equal(sim.tr.shouldStop(), 'max');
+  assert.equal(sim.tr.remainingSilenceSec(), 30);
+});
+
+test('SilenceTracker: sample rate other than 48 kHz uses 20 ms frames', () => {
+  let now = 0;
+  const tr = new SilenceTracker({ now: () => now, sampleRate: 44100 });
+  const f = new Float32Array(882).fill(0.1); // -20 dBFS, 20 ms @ 44.1k
+  now = 1000;
+  tr.feed(f, 44100);
+  now = 1020;
+  tr.feed(f, 44100);
+  assert.equal(tr.lastVoiceAt, 1020);
+});
+
+// ---- sensitivity persistence (VV4c) -----------------------------------------
+
+function fakeStorage(initial = {}, { failGet = false, failSet = false } = {}) {
+  const data = { ...initial };
+  return {
+    data,
+    getItem(k) {
+      if (failGet) throw new Error('denied');
+      return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null;
+    },
+    setItem(k, v) {
+      if (failSet) throw new Error('denied');
+      data[k] = String(v);
+    },
+  };
+}
+
+test('sensitivity storage: read / write, invalid value and failures fall back to normal', () => {
+  assert.equal(SENS_STORAGE_KEY, 'wt.voice.sens');
+  assert.equal(loadSensitivity(fakeStorage()), 'normal');
+  assert.equal(loadSensitivity(fakeStorage({ [SENS_STORAGE_KEY]: 'low' })), 'low');
+  assert.equal(loadSensitivity(fakeStorage({ [SENS_STORAGE_KEY]: 'high' })), 'high');
+  assert.equal(loadSensitivity(fakeStorage({ [SENS_STORAGE_KEY]: 'loud' })), 'normal');
+  assert.equal(loadSensitivity(fakeStorage({ [SENS_STORAGE_KEY]: '' })), 'normal');
+  assert.equal(loadSensitivity(fakeStorage({}, { failGet: true })), 'normal');
+  assert.equal(loadSensitivity(null), 'normal');
+  const st = fakeStorage();
+  saveSensitivity(st, 'low');
+  assert.equal(st.data[SENS_STORAGE_KEY], 'low');
+  assert.doesNotThrow(() => saveSensitivity(fakeStorage({}, { failSet: true }), 'low'));
+  assert.doesNotThrow(() => saveSensitivity(null, 'low'));
+  assert.deepEqual(['high', 'normal', 'low'].map(nextSens), ['normal', 'low', 'high']);
+});
+
+test('voiceTranscribeUrl carries sens, and postAudio sends it to the server', async () => {
+  assert.equal(voiceTranscribeUrl('low'), '/api/voice/transcribe?sens=low');
+  assert.equal(voiceTranscribeUrl('high'), '/api/voice/transcribe?sens=high');
+  assert.equal(voiceTranscribeUrl('bogus'), '/api/voice/transcribe?sens=normal');
+  const origFetch = globalThis.fetch;
+  let seen = null;
+  globalThis.fetch = async (url) => {
+    seen = url;
+    return new Response(JSON.stringify({ text: 'x' }), { status: 200 });
+  };
+  try {
+    await postAudio(voiceTranscribeUrl('low'), new Uint8Array(4));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  assert.ok(seen.includes('sens=low'));
 });
 
 // ---- appendText & formatDuration -------------------------------------------
@@ -249,7 +434,7 @@ test('postAudio throws ApiError on non-2xx, TypeError on timeout, AbortError on 
 
 // ---- VoiceController state machine -----------------------------------------
 
-function makeHarness({ postAudioFn, startError = null } = {}) {
+function makeHarness({ postAudioFn, startError = null, storage = fakeStorage() } = {}) {
   let now = 0;
   let nextIntervalId = 1;
   const intervals = new Map();
@@ -291,6 +476,7 @@ function makeHarness({ postAudioFn, startError = null } = {}) {
   const ctrl = new VoiceController({
     recorderFactory,
     postAudio: postAudioFn,
+    storage,
     now: () => now,
     setIntervalFn: (fn, ms) => {
       const id = nextIntervalId++;
@@ -344,7 +530,7 @@ test('VoiceController: success appends via appendText and returns to idle', asyn
 
   await h.ctrl.toggle();
   assert.equal(h.ctrl.state, 'recording');
-  assert.equal(h.statuses.at(-1).text, '● 錄音中 0:00（30 秒無聲自動停止）');
+  assert.equal(h.statuses.at(-1).text, '● 錄音中 0:00　安靜 30 秒後自動停止');
 
   await h.ctrl.toggle();
   assert.equal(h.ctrl.state, 'idle');
@@ -531,7 +717,7 @@ test('VoiceController: 1 s wall-clock interval updates timer and auto-stops at 3
 
   h.setNow(12000);
   h.tickIntervals();
-  assert.equal(h.statuses.at(-1).text, '● 錄音中 0:12（30 秒無聲自動停止）');
+  assert.equal(h.statuses.at(-1).text, '● 錄音中 0:12　安靜 18 秒後自動停止');
   assert.equal(h.ctrl.state, 'recording');
 
   h.setNow(30000);
@@ -689,4 +875,124 @@ test('VoiceController: onTrackEnded fired during recorder start does not stay in
   assert.deepEqual(states, ['recording', 'busy', 'idle']);
   assert.equal(uploaded.length, 1);
   assert.deepEqual(transcripts, ['啟動中結束']);
+});
+
+// ---- VoiceController sensitivity (VV4c) -------------------------------------
+
+function flush() {
+  return new Promise((r) => setImmediate(r));
+}
+
+test('VoiceController: steady -38 dBFS noise auto-stops after 30 s silence (field bug, via controller)', async () => {
+  let uploaded = 0;
+  const h = makeHarness({ postAudioFn: async () => { uploaded++; return { text: '' }; } });
+  await h.ctrl.toggle();
+  const noise = new Float32Array(960).fill(10 ** (-38 / 20));
+  // 1 s wall-clock steps; 50 frames of noise per second
+  for (let sec = 1; sec <= 30; sec++) {
+    for (let i = 0; i < 50; i++) h.recorders[0].onAudio(noise, 48000);
+    h.setNow(sec * 1000);
+    h.tickIntervals();
+    if (sec < 30) {
+      assert.equal(h.ctrl.state, 'recording', `sec ${sec}`);
+      assert.equal(h.statuses.at(-1).text, `● 錄音中 0:${String(sec).padStart(2, '0')}　安靜 ${30 - sec} 秒後自動停止`);
+    }
+  }
+  await flush();
+  assert.equal(uploaded, 1);
+  assert.equal(h.ctrl.state, 'idle');
+});
+
+test('VoiceController: #voiceSens cycle high->normal->low->high, persists, applies without resetting countdown', async () => {
+  const storage = fakeStorage({ [SENS_STORAGE_KEY]: 'high' });
+  const h = makeHarness({ postAudioFn: async () => ({ text: '' }), storage });
+  await h.ctrl.toggle();
+  assert.equal(h.ctrl.sensitivity, 'high');
+  assert.equal(h.statuses.at(-1).sensLabel, '高');
+  h.setNow(10000);
+  h.tickIntervals();
+  assert.match(h.statuses.at(-1).text, /安靜 20 秒/);
+  h.ctrl.cycleSensitivity();
+  assert.equal(h.ctrl.sensitivity, 'normal');
+  assert.equal(storage.data[SENS_STORAGE_KEY], 'normal');
+  assert.equal(h.statuses.at(-1).sensLabel, '中');
+  assert.match(h.statuses.at(-1).text, /安靜 20 秒/); // not reset
+  h.ctrl.cycleSensitivity();
+  assert.equal(h.ctrl.sensitivity, 'low');
+  assert.equal(storage.data[SENS_STORAGE_KEY], 'low');
+  assert.equal(h.statuses.at(-1).sensLabel, '低');
+  h.ctrl.cycleSensitivity();
+  assert.equal(h.ctrl.sensitivity, 'high');
+  assert.equal(h.statuses.at(-1).kind, 'recording');
+});
+
+test('VoiceController: storage failures / invalid value fall back to normal without error', async () => {
+  for (const storage of [
+    fakeStorage({}, { failGet: true, failSet: true }),
+    fakeStorage({ [SENS_STORAGE_KEY]: 'nope' }),
+  ]) {
+    const h = makeHarness({ postAudioFn: async () => ({ text: '' }), storage });
+    await h.ctrl.toggle();
+    assert.equal(h.ctrl.state, 'recording');
+    assert.equal(h.ctrl.sensitivity, 'normal');
+    assert.equal(h.statuses.at(-1).sensLabel, '中');
+    assert.doesNotThrow(() => h.ctrl.cycleSensitivity());
+    assert.equal(h.ctrl.sensitivity, 'low');
+  }
+});
+
+test('VoiceController: sensitivity changes the detector immediately (-46 dBFS bursts)', async () => {
+  const storage = fakeStorage({ [SENS_STORAGE_KEY]: 'normal' });
+  const h = makeHarness({ postAudioFn: async () => ({ text: '' }), storage });
+  await h.ctrl.toggle();
+  const quiet = new Float32Array(960).fill(10 ** (-60 / 20));
+  const burst = new Float32Array(960).fill(10 ** (-46 / 20));
+  for (let i = 0; i < 100; i++) h.recorders[0].onAudio(quiet, 48000);
+  h.setNow(20000);
+  for (let i = 0; i < 5; i++) h.recorders[0].onAudio(burst, 48000); // normal: not voice
+  h.tickIntervals();
+  assert.match(h.statuses.at(-1).text, /安靜 10 秒/);
+  h.ctrl.cycleSensitivity(); // normal -> low
+  h.ctrl.cycleSensitivity(); // low -> high
+  assert.equal(h.ctrl.sensitivity, 'high');
+  for (let i = 0; i < 5; i++) h.recorders[0].onAudio(burst, 48000); // high: voice
+  h.tickIntervals();
+  assert.match(h.statuses.at(-1).text, /安靜 30 秒/);
+});
+
+test('VoiceController: sensitivity bound at stop is used for upload and for retry, even if changed later', async () => {
+  const storage = fakeStorage({ [SENS_STORAGE_KEY]: 'normal' });
+  const calls = [];
+  let fail = true;
+  const h = makeHarness({
+    storage,
+    postAudioFn: async (wav, _signal, sens) => {
+      calls.push({ wav, sens });
+      if (fail) throw new ApiError(502, 'bad gateway');
+      return { text: 'ok' };
+    },
+  });
+  await h.ctrl.toggle();
+  h.ctrl.cycleSensitivity(); // low
+  await h.ctrl.toggle(); // stop & upload
+  await flush();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sens, 'low');
+  assert.equal(h.ctrl.hasKeptWav, true);
+
+  // User changes the persisted setting afterwards (e.g. another tab).
+  storage.data[SENS_STORAGE_KEY] = 'high';
+  fail = false;
+  await h.ctrl.retry();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].sens, 'low');
+  assert.equal(calls[1].wav, calls[0].wav);
+  assert.deepEqual(h.transcripts, ['ok']);
+
+  // A new recording starts from the persisted value again.
+  await h.ctrl.toggle();
+  assert.equal(h.ctrl.sensitivity, 'high');
+  await h.ctrl.toggle();
+  await flush();
+  assert.equal(calls[2].sens, 'high');
 });
