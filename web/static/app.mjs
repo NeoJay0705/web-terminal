@@ -6,6 +6,7 @@ import { Connection, backoffDelay } from './connection.mjs';
 import {
   ScrollAccumulator, TouchScroller, feedWheel, keySequence, shiftEnterHandler, submitCompose,
 } from './input.mjs';
+import { applyTheme, loadTheme, nextTheme, saveTheme, termTheme } from './theme.mjs';
 import {
   VoiceController, appendText, createBrowserRecorder, voiceSupported, voiceTranscribeUrl,
 } from './voice.mjs';
@@ -18,6 +19,8 @@ const MSG_UNREACHABLE = '無法連線（網路中斷或安全檢查未通過）'
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
 const lsDel = (k) => { try { localStorage.removeItem(k); } catch { /* ignore */ } };
+
+let currentTheme = loadTheme();
 
 const state = {
   sessions: [],
@@ -95,6 +98,25 @@ function updateEmpty() {
   $('emptyList').classList.toggle('hidden', !has);
 }
 
+/* ------------------------------------------------------------------ theme */
+
+// The button shows the mode you will switch TO.
+function updateThemeBtn() {
+  const btn = $('themeBtn');
+  const toLight = currentTheme === 'dark';
+  const label = toLight ? '切換為淺色' : '切換為深色';
+  btn.textContent = toLight ? '☀' : '☾';
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
+}
+
+function toggleTheme() {
+  currentTheme = nextTheme(currentTheme);
+  saveTheme(undefined, currentTheme);
+  applyTheme(currentTheme, { doc: document, term: state.term });
+  updateThemeBtn();
+}
+
 /* --------------------------------------------------------------- terminal */
 
 function ensureTerm() {
@@ -105,7 +127,7 @@ function ensureTerm() {
     scrollback: 0, // history is tmux's; the 「歷史」 view reads it from the server
     fontSize: 13,
     fontFamily: 'ui-monospace, "SF Mono", Menlo, "Noto Sans Mono CJK TC", monospace',
-    theme: { background: '#1e1e1e', foreground: '#d4d4d4' },
+    theme: termTheme(currentTheme),
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
@@ -590,6 +612,9 @@ function setupLogin() {
 function setupUi() {
   $('menuBtn').addEventListener('click', openDrawer);
   $('scrim').addEventListener('click', closeDrawer);
+  $('themeBtn').addEventListener('click', toggleTheme);
+  applyTheme(currentTheme, { doc: document }); // normally already done by theme-init.js
+  updateThemeBtn();
   $('historyBtn').addEventListener('click', openHistory);
   $('copyDoneBtn').addEventListener('click', () => $('copyView').classList.add('hidden'));
   $('newBtn').addEventListener('click', openNew);

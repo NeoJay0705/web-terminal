@@ -165,6 +165,62 @@ test('V9 + V9b + VV5 desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter, V
     await expect(page.locator('#empty')).toBeHidden();
   });
 
+  await test.step('TH. theme toggle: default dark; light applies to CSS, meta, xterm; persists across reload; back to dark', async () => {
+    const html = page.locator('html');
+    const btn = page.locator('#themeBtn');
+    const metaColor = () => page.locator('meta[name="theme-color"]').getAttribute('content');
+    const lsTheme = () => page.evaluate(() => localStorage.getItem('wt.theme'));
+    const bodyBg = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    // xterm 6 paints theme.background as an inline style on `.xterm-scrollable-element` (the wrapper of
+    // the viewport + screen); that is the element that follows term.options.theme.
+    const xtermBg = () => page.evaluate(() => {
+      const el = document.querySelector('#term .xterm .xterm-scrollable-element');
+      return el ? getComputedStyle(el).backgroundColor : null;
+    });
+    const reattached = async () => {
+      await expect(page.locator('#app')).toBeVisible();
+      await expect(page.locator('#sessName')).toHaveText('e2e1');
+      await expect(page.locator('#dot')).not.toHaveClass(/warn|err/);
+    };
+
+    // default: dark
+    await expect(html).toHaveAttribute('data-theme', 'dark');
+    await expect(btn).toHaveText('☀');
+    await expect(btn).toHaveAttribute('aria-label', '切換為淺色');
+    expect(await bodyBg()).toBe('rgb(30, 30, 30)');
+    expect(await xtermBg()).toBe('rgb(30, 30, 30)');
+    expect(await metaColor()).toBe('#1e1e1e');
+
+    // -> light
+    await btn.click();
+    await expect(html).toHaveAttribute('data-theme', 'light');
+    expect(await bodyBg()).toBe('rgb(255, 255, 255)');
+    await expect.poll(xtermBg, { message: 'xterm screen background is white' }).toBe('rgb(255, 255, 255)');
+    expect(await lsTheme()).toBe('light');
+    expect(await metaColor()).toBe('#f3f3f3');
+    await expect(btn).toHaveText('☾');
+    await expect(btn).toHaveAttribute('aria-label', '切換為深色');
+    await expect(btn).toHaveAttribute('title', '切換為深色');
+
+    // reload -> still light (re-login if the login view shows)
+    await page.reload();
+    if (await page.locator('#login').isVisible()) await login(page, PASSWORD());
+    await reattached();
+    await expect(html).toHaveAttribute('data-theme', 'light');
+    await expect(btn).toHaveText('☾');
+    expect(await metaColor()).toBe('#f3f3f3');
+    await expect.poll(xtermBg, { message: 'xterm background still white after reload' }).toBe('rgb(255, 255, 255)');
+
+    // -> dark again
+    await btn.click();
+    await expect(html).toHaveAttribute('data-theme', 'dark');
+    await expect(btn).toHaveText('☀');
+    expect(await lsTheme()).toBe('dark');
+    expect(await metaColor()).toBe('#1e1e1e');
+    expect(await bodyBg()).toBe('rgb(30, 30, 30)');
+    await expect.poll(xtermBg).toBe('rgb(30, 30, 30)');
+  });
+
   await test.step('d. echo 測試 -> output line 測試', async () => {
     await page.locator('#term').click();
     await page.keyboard.type('echo 測試');
