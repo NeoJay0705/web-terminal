@@ -416,6 +416,7 @@ test('V9 + V9b + VV5 desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter, V
     await expect(cin).toHaveValue('');
     await page.locator('#voiceRetry').click();
     await expect(cin).toHaveValue('git status');
+    await expect(voiceStatus).toContainText('重試的文字已加在輸入框最後');
     await expect(voiceStatus).toBeHidden();
     expect(bodies).toHaveLength(2);
     expect(bodies[0]).not.toBeNull();
@@ -445,9 +446,12 @@ test('V9 + V9b + VV5 desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter, V
     expect(await page.evaluate(() => localStorage.getItem('wt.voice.sens'))).toBe('low');
     await sleep(1500);
     const reqP = page.waitForRequest((r) => r.method() === 'POST' && VOICE_URL_RE.test(r.url()));
+    const resP = page.waitForResponse((r) => r.request().method() === 'POST' && VOICE_URL_RE.test(r.url()));
     await micBtn.click();
     const req = await reqP;
     expect(req.url()).toContain('sens=low');
+    await resP;
+    await expect(voiceStatus).not.toContainText('辨識中');
     // tone is loud (~-20 dBFS): accept either a transcription or 沒有偵測到說話, but never an error state
     await expect(voiceStatus).not.toContainText('辨識失敗');
     await expect(micBtn).toBeEnabled();
@@ -465,8 +469,11 @@ test('V9 + V9b + VV5 desktop: a-i, k, D-wheel, D-shell-no-junk, D-shift-enter, V
     await expect(voiceSens).toHaveText('靈敏度：低');
     await sleep(1000);
     const reqP2 = page.waitForRequest((r) => r.method() === 'POST' && VOICE_URL_RE.test(r.url()));
+    const resP2 = page.waitForResponse((r) => r.request().method() === 'POST' && VOICE_URL_RE.test(r.url()));
     await micBtn.click();
     expect((await reqP2).url()).toContain('sens=low');
+    await resP2;
+    await expect(voiceStatus).not.toContainText('辨識中');
     await expect(micBtn).toBeEnabled();
     await expect(voiceStatus).not.toContainText('辨識失敗');
 

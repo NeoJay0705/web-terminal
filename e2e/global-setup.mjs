@@ -60,6 +60,38 @@ function fakeMicWav() {
   return pcm;
 }
 
+// Synthetic "speech" with pauses for long-voice segmentation e2e (VV15):
+// 48 kHz mono 16-bit PCM, repeating 4.0 s of speech bursts + 0.8 s of digital silence
+// (Chrome loops the file continuously).
+function fakeMicGappedWav() {
+  const rate = 48000;
+  const speechN = rate * 4; // 4.0 s speech
+  const gapN = Math.round(rate * 0.8); // 0.8 s digital silence
+  const n = speechN + gapN;
+  const pcm = Buffer.alloc(44 + n * 2);
+  pcm.write('RIFF', 0, 'latin1');
+  pcm.writeUInt32LE(36 + n * 2, 4);
+  pcm.write('WAVEfmt ', 8, 'latin1');
+  pcm.writeUInt32LE(16, 16);
+  pcm.writeUInt16LE(1, 20);
+  pcm.writeUInt16LE(1, 22);
+  pcm.writeUInt32LE(rate, 24);
+  pcm.writeUInt32LE(rate * 2, 28);
+  pcm.writeUInt16LE(2, 32);
+  pcm.writeUInt16LE(16, 34);
+  pcm.write('data', 36, 'latin1');
+  pcm.writeUInt32LE(n * 2, 40);
+  const amp = 0.22 * 32767 * 0.9;
+  for (let i = 0; i < speechN; i++) {
+    const t = i / rate;
+    const env = 0.5 + 0.5 * Math.sin(2 * Math.PI * 3 * t);
+    const v = (Math.sin(2 * Math.PI * 300 * t) + Math.sin(2 * Math.PI * 1200 * t)) * 0.5 * (0.6 + 0.8 * env);
+    pcm.writeInt16LE(Math.round(v * amp), 44 + i * 2);
+  }
+  // Remaining gapN samples are already zero (digital silence).
+  return pcm;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export default async function globalSetup() {
@@ -101,6 +133,8 @@ export default async function globalSetup() {
 
     const micWav = path.join(tmp, 'fake-mic.wav');
     writeFileSync(micWav, fakeMicWav());
+    const micGappedWav = path.join(tmp, 'fake-mic-gapped.wav');
+    writeFileSync(micGappedWav, fakeMicGappedWav());
     const fakeAgy = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs'); // executable in the repo
     const cleanLog = path.join(tmp, 'fake-agy-clean.log');
     const eventsLog = path.join(tmp, 'fake-agy-events.log');
@@ -135,6 +169,7 @@ export default async function globalSetup() {
     process.env.WT_E2E_TMUX_SOCKET = tmuxSocket;
     process.env.WT_E2E_TMUX_TMPDIR = tmuxTmp;
     process.env.WT_E2E_FAKE_MIC_WAV = micWav;
+    process.env.WT_E2E_FAKE_MIC_GAPPED_WAV = micGappedWav;
     process.env.WT_E2E_FAKE_AGY_CLEAN_LOG = cleanLog;
     process.env.WT_E2E_FAKE_AGY_EVENTS = eventsLog;
   } catch (e) {

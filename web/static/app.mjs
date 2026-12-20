@@ -540,10 +540,11 @@ const voice = new VoiceController({
   postAudio: (blob, signal, sens) => postAudio(voiceTranscribeUrl(sens), blob, undefined, signal),
   onState: (s) => {
     const btn = $('micBtn');
-    btn.classList.toggle('recording', s === 'recording');
-    btn.disabled = s === 'busy';
-    btn.textContent = s === 'recording' ? '■' : '🎤';
-    const label = s === 'recording' ? '停止錄音' : (s === 'busy' ? '辨識中' : '語音輸入');
+    const rec = s === 'recording';
+    btn.classList.toggle('recording', rec);
+    btn.disabled = false;
+    btn.textContent = rec ? '■' : '🎤';
+    const label = rec ? '停止錄音' : '語音輸入';
     btn.title = label;
     btn.setAttribute('aria-label', label);
   },
@@ -570,10 +571,20 @@ const voice = new VoiceController({
   },
   onTranscript: (text) => {
     const cin = $('cin');
+    const oldLen = cin.value.length;
+    const keepCaret = document.activeElement === cin
+      && (cin.selectionStart !== oldLen || cin.selectionEnd !== oldLen);
+    const selStart = cin.selectionStart;
+    const selEnd = cin.selectionEnd;
+    const selDir = cin.selectionDirection;
     cin.value = appendText(cin.value, text);
-    const end = cin.value.length;
-    cin.selectionStart = end;
-    cin.selectionEnd = end;
+    if (keepCaret) {
+      cin.setSelectionRange(selStart, selEnd, selDir);
+    } else {
+      const end = cin.value.length;
+      cin.selectionStart = end;
+      cin.selectionEnd = end;
+    }
     cin.dispatchEvent(new Event('input'));
   },
   onAuthLost: () => showLogin(),
