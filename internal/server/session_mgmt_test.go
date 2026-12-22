@@ -848,6 +848,53 @@ func TestWebSocket_RenameNotice(t *testing.T) {
 	}
 }
 
+func TestWebSocket_RenameNoticeImmediateOnPatch(t *testing.T) {
+	const pw = "correct-horse-battery"
+	// Use a re-check interval far longer than the wait so the notice must come
+	// directly from PATCH's notifyRename rather than the periodic ticker.
+	h := startTmuxTestServerWithIntervals(t, pw, 0, time.Minute)
+	cookie1 := h.loginCookie(t, pw)
+	cookie2 := h.loginCookie(t, pw)
+
+	h.mustRunTmux(t, "-f", "/dev/null", "new-session", "-d", "-s", "orig")
+	list := h.listSessions(t, cookie1)
+	if len(list) != 1 || list[0].Name != "orig" {
+		t.Fatalf("initial list = %+v", list)
+	}
+	sessID := list[0].ID
+	tmuxID, _, _ := strings.Cut(sessID, "-")
+
+	conn1, _, err := h.dialWS(t, "/ws?session=orig&cols=80&rows=24", cookie1, h.origin)
+	if err != nil {
+		t.Fatalf("dialWS 1: %v", err)
+	}
+	defer conn1.CloseNow()
+	conn2, _, err := h.dialWS(t, "/ws?session=orig&cols=80&rows=24", cookie2, h.origin)
+	if err != nil {
+		t.Fatalf("dialWS 2: %v", err)
+	}
+	defer conn2.CloseNow()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := h.runTmux(t, "list-clients", "-t", tmuxID, "-F", "#{client_pid}")
+		if err == nil && len(strings.Fields(out)) == 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	resp, body := h.doAPI(t, http.MethodPatch, "/api/sessions/orig", cookie1, map[string]string{
+		"id":   sessID,
+		"name": "via-patch-fast",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH status=%d body=%q", resp.StatusCode, body)
+	}
+	waitSessionRenameMsg(t, conn1, "via-patch-fast", 2*time.Second)
+	waitSessionRenameMsg(t, conn2, "via-patch-fast", 2*time.Second)
+}
+
 func TestNewEndpointsAuthOriginAndCSP(t *testing.T) {
 	const pw = "correct-horse-battery"
 	h := startTmuxTestServer(t, pw, 0)
