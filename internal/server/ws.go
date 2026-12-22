@@ -63,6 +63,53 @@ func (s *Server) attachedCount(session, tokenHash string) int {
 	return n
 }
 
+func (s *Server) registerRename(sessionID string) chan string {
+	ch := make(chan string, 1)
+	s.attachMu.Lock()
+	if s.renameSubs[sessionID] == nil {
+		s.renameSubs[sessionID] = make(map[chan string]struct{})
+	}
+	s.renameSubs[sessionID][ch] = struct{}{}
+	s.attachMu.Unlock()
+	return ch
+}
+
+func (s *Server) unregisterRename(sessionID string, ch chan string) {
+	s.attachMu.Lock()
+	if subs := s.renameSubs[sessionID]; subs != nil {
+		delete(subs, ch)
+		if len(subs) == 0 {
+			delete(s.renameSubs, sessionID)
+		}
+	}
+	s.attachMu.Unlock()
+}
+
+func (s *Server) notifyRename(sessionID, newName string) {
+	s.attachMu.Lock()
+	subs := make([]chan string, 0, len(s.renameSubs[sessionID]))
+	for ch := range s.renameSubs[sessionID] {
+		subs = append(subs, ch)
+	}
+	s.attachMu.Unlock()
+
+	for _, ch := range subs {
+		// Capacity 1: drop an unread older name so the latest name wins.
+		for {
+			select {
+			case ch <- newName:
+				goto next
+			default:
+				select {
+				case <-ch:
+				default:
+				}
+			}
+		}
+	next:
+	}
+}
+
 func parseDim(raw string, def int) uint16 {
 	if raw == "" {
 		return uint16(def)
@@ -116,16 +163,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	sessionName := q.Get("session")
 
-	exists, err := s.tmux.Exists(sessionName)
+	sess, ok, err := s.tmux.Find(sessionName)
 	if err != nil {
 		s.logf("ws check session %q: %v", sessionName, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
-	if !exists {
+	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
+	sessionID := sess.Key
+	tmuxID := sess.TmuxID
+	currentName := sess.Name
 
 	cols := parseDim(q.Get("cols"), wsDefaultCols)
 	rows := parseDim(q.Get("rows"), wsDefaultRows)
@@ -145,13 +195,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	// Track attachment before starting tmux and decrement only after tmux is
 	// reaped, avoiding transient over-counting in GET /api/sessions.
-	s.incAttach(sessionName, tokenHash)
-	defer s.decAttach(sessionName, tokenHash)
+	s.incAttach(sessionID, tokenHash)
+	defer s.decAttach(sessionID, tokenHash)
 
-	cmd := s.tmux.AttachCmd(sessionName)
+	renameCh := s.registerRename(sessionID)
+	defer s.unregisterRename(sessionID, renameCh)
+
+	cmd := s.tmux.AttachCmd(tmuxID)
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
 	if err != nil {
-		s.logf("ws pty start %q: %v", sessionName, err)
+		s.logf("ws pty start %q (%s): %v", sessionName, tmuxID, err)
 		_ = conn.Close(websocket.StatusInternalError, "pty start failed")
 		return
 	}
@@ -280,7 +333,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 					}
 				case "wheel":
 					if up, n, ok := parseWheel(ctrl.Dir, ctrl.N); ok {
-						_ = s.tmux.Wheel(sessionName, up, n)
+						_ = s.tmux.Wheel(tmuxID, up, n)
 					}
 				default:
 					// ignore unknown control
@@ -304,11 +357,29 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	authTicker := time.NewTicker(authCheckInterval)
 	defer authTicker.Stop()
 
+	sendSessionName := func(name string) error {
+		payload, err := json.Marshal(struct {
+			Type string `json:"t"`
+			Name string `json:"name"`
+		}{Type: "session", Name: name})
+		if err != nil {
+			return err
+		}
+		return conn.Write(ioCtx, websocket.MessageText, payload)
+	}
+
 	for {
 		select {
 		case <-wsReadDone:
 			// Client disconnected, ping failed auth (4401), or idle timeout fired (1000).
 			return
+		case newName := <-renameCh:
+			if newName != currentName {
+				currentName = newName
+				if werr := sendSessionName(newName); werr != nil {
+					return
+				}
+			}
 		case <-procExited:
 			stopIdle()
 			// Drain any final PTY output before sending the WebSocket close frame.
@@ -317,7 +388,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			case <-time.After(500 * time.Millisecond):
 				closePTY()
 			}
-			stillExists, err := s.tmux.Exists(sessionName)
+			_, stillExists, err := s.tmux.FindByID(sessionID)
 			if err == nil && !stillExists {
 				_ = conn.Close(wsStatusSessionEnded, "session ended")
 			} else {
@@ -329,6 +400,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				stopIdle()
 				_ = conn.Close(wsStatusUnauthorized, "unauthorized")
 				return
+			}
+			if cur, ok, err := s.tmux.FindByID(sessionID); err == nil && ok && cur.Name != currentName {
+				currentName = cur.Name
+				if werr := sendSessionName(cur.Name); werr != nil {
+					return
+				}
 			}
 		case <-ioCtx.Done():
 			stopIdle()

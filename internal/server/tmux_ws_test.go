@@ -82,6 +82,7 @@ func startTmuxTestServerWithIntervals(t *testing.T, password string, idleTimeout
 		Static:            web.Static(),
 		Auth:              mgr,
 		Tmux:              &tmux.Client{Socket: sock},
+		StateDir:          dir,
 		IdleTimeout:       idleTimeout,
 		AuthCheckInterval: authCheckInterval,
 		Logf:              t.Logf,
@@ -224,6 +225,7 @@ func (h *tmuxHarness) dialWS(t *testing.T, pathAndQuery string, cookie *http.Coo
 }
 
 type apiSession struct {
+	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Windows int    `json:"windows"`
 	Others  int    `json:"others"`
@@ -285,14 +287,14 @@ func TestSessionsAPI_NoServerAndCRUD(t *testing.T) {
 		}
 	}
 
-	// POST named session "build" -> 201 {"name":"build"}.
+	// POST named session "build" -> 201 {"id":"...","name":"build"}.
 	resp, body = h.doAPI(t, http.MethodPost, "/api/sessions", cookie, map[string]string{"name": "build"})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST build status = %d body=%q, want 201", resp.StatusCode, body)
 	}
 	var created map[string]string
-	if err := json.Unmarshal(body, &created); err != nil || created["name"] != "build" {
-		t.Fatalf("POST build body = %q, want name=build", body)
+	if err := json.Unmarshal(body, &created); err != nil || created["name"] != "build" || !strings.HasPrefix(created["id"], "$") {
+		t.Fatalf("POST build body = %q, want id and name=build", body)
 	}
 
 	// POST duplicate "build" -> 409 {"error":"exists"}.
@@ -349,7 +351,7 @@ func TestSessionsAPI_NoServerAndCRUD(t *testing.T) {
 	if _, ok := names["build"]; ok {
 		t.Fatalf("build should have been deleted; got %+v", list)
 	}
-	if s, ok := names["build-1"]; !ok || s.Windows < 1 || s.Others != 0 {
+	if s, ok := names["build-1"]; !ok || s.ID == "" || s.Windows < 1 || s.Others != 0 {
 		t.Fatalf("build-1 missing or unexpected: %+v", list)
 	}
 	if _, ok := names[autoName]; !ok {

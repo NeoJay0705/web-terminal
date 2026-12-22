@@ -42,6 +42,7 @@ type Options struct {
 	Static            fs.FS
 	Auth              *auth.Manager
 	Tmux              *tmux.Client
+	StateDir          string
 	IdleTimeout       time.Duration
 	AuthCheckInterval time.Duration
 	Logf              func(format string, args ...any)
@@ -68,13 +69,15 @@ type Server struct {
 	certs             *tlsgate.CertCache
 	auth              *auth.Manager
 	tmux              *tmux.Client
+	order             *orderStore
 	idleTimeout       time.Duration
 	authCheckInterval time.Duration
 	logf              func(string, ...any)
 	voice             Voice
 
-	attachMu sync.Mutex
-	attached map[attachKey]int
+	attachMu   sync.Mutex
+	attached   map[attachKey]int
+	renameSubs map[string]map[chan string]struct{}
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -141,11 +144,13 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		certs:             certs,
 		auth:              opts.Auth,
 		tmux:              tmuxClient,
+		order:             newOrderStore(opts.StateDir, logf),
 		idleTimeout:       idleTimeout,
 		authCheckInterval: authCheckInterval,
 		logf:              logf,
 		voice:             opts.Voice,
 		attached:          make(map[attachKey]int),
+		renameSubs:        make(map[string]map[chan string]struct{}),
 		baseCtx:           baseCtx,
 		baseCancel:        baseCancel,
 	}
@@ -156,6 +161,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	mux.Handle("GET /api/me", s.requireAuth(http.HandlerFunc(s.handleMe)))
 	mux.Handle("GET /api/sessions", s.requireAuth(http.HandlerFunc(s.handleListSessions)))
 	mux.Handle("POST /api/sessions", s.requireAuth(http.HandlerFunc(s.handleCreateSession)))
+	mux.Handle("PUT /api/sessions/order", s.requireAuth(http.HandlerFunc(s.handlePutSessionOrder)))
+	mux.Handle("PATCH /api/sessions/{name}", s.requireAuth(http.HandlerFunc(s.handleRenameSession)))
 	mux.Handle("DELETE /api/sessions/{name}", s.requireAuth(http.HandlerFunc(s.handleDeleteSession)))
 	mux.Handle("GET /api/sessions/{name}/history", s.requireAuth(http.HandlerFunc(s.handleSessionHistory)))
 	if s.voice != nil {

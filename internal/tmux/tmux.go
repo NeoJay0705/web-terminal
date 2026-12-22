@@ -25,15 +25,24 @@ var (
 	// ErrExists indicates a session with the requested name already exists.
 	ErrExists = errors.New("session already exists")
 
-	// ErrNotFound indicates no session with the exact requested name exists.
+	// ErrNotFound indicates no matching session exists.
 	ErrNotFound = errors.New("session not found")
+
+	// ErrSessionChanged indicates a session's name and id no longer refer to
+	// the same tmux session.
+	ErrSessionChanged = errors.New("session changed")
 
 	validNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 )
 
+const sessionListFormat = "#{session_name}\t#{session_windows}\t#{session_attached}\t#{session_id}\t#{session_created}"
+
 // Session describes one tmux session reported by list-sessions.
 type Session struct {
+	TmuxID   string
+	Key      string
 	Name     string
+	Created  int64
 	Windows  int
 	Attached int
 }
@@ -102,12 +111,57 @@ func isNoServerErr(err error, stderr string) bool {
 		strings.Contains(stderr, "error connecting to")
 }
 
+func parseSessionLine(line string) (Session, error) {
+	// Parse from the right in case a pre-existing session name contains a tab.
+	i4 := strings.LastIndexByte(line, '\t')
+	if i4 < 0 {
+		return Session{}, fmt.Errorf("tmux list-sessions: unexpected output line %q", line)
+	}
+	i3 := strings.LastIndexByte(line[:i4], '\t')
+	if i3 < 0 {
+		return Session{}, fmt.Errorf("tmux list-sessions: unexpected output line %q", line)
+	}
+	i2 := strings.LastIndexByte(line[:i3], '\t')
+	if i2 < 0 {
+		return Session{}, fmt.Errorf("tmux list-sessions: unexpected output line %q", line)
+	}
+	i1 := strings.LastIndexByte(line[:i2], '\t')
+	if i1 < 0 {
+		return Session{}, fmt.Errorf("tmux list-sessions: unexpected output line %q", line)
+	}
+	name := line[:i1]
+	windows, err := strconv.Atoi(line[i1+1 : i2])
+	if err != nil {
+		return Session{}, fmt.Errorf("tmux list-sessions: parse windows in %q: %w", line, err)
+	}
+	attached, err := strconv.Atoi(line[i2+1 : i3])
+	if err != nil {
+		return Session{}, fmt.Errorf("tmux list-sessions: parse attached in %q: %w", line, err)
+	}
+	tmuxID := line[i3+1 : i4]
+	if !strings.HasPrefix(tmuxID, "$") || len(tmuxID) < 2 {
+		return Session{}, fmt.Errorf("tmux list-sessions: parse session_id in %q", line)
+	}
+	created, err := strconv.ParseInt(line[i4+1:], 10, 64)
+	if err != nil {
+		return Session{}, fmt.Errorf("tmux list-sessions: parse created in %q: %w", line, err)
+	}
+	return Session{
+		TmuxID:   tmuxID,
+		Key:      fmt.Sprintf("%s-%d", tmuxID, created),
+		Name:     name,
+		Created:  created,
+		Windows:  windows,
+		Attached: attached,
+	}, nil
+}
+
 // List returns all tmux sessions on the configured socket. If no tmux server
 // is running, it returns an empty non-nil slice and a nil error.
 func (c *Client) List() ([]Session, error) {
 	stdout, stderr, err := c.run(
 		"list-sessions",
-		"-F", "#{session_name}\t#{session_windows}\t#{session_attached}",
+		"-F", sessionListFormat,
 	)
 	if err != nil {
 		if isNoServerErr(err, stderr) {
@@ -121,36 +175,58 @@ func (c *Client) List() ([]Session, error) {
 		if line == "" {
 			continue
 		}
-		// Parse from the right in case a pre-existing session name contains a tab.
-		i2 := strings.LastIndexByte(line, '\t')
-		if i2 < 0 {
-			return nil, fmt.Errorf("tmux list-sessions: unexpected output line %q", line)
-		}
-		i1 := strings.LastIndexByte(line[:i2], '\t')
-		if i1 < 0 {
-			return nil, fmt.Errorf("tmux list-sessions: unexpected output line %q", line)
-		}
-		name := line[:i1]
-		windows, err := strconv.Atoi(line[i1+1 : i2])
+		sess, err := parseSessionLine(line)
 		if err != nil {
-			return nil, fmt.Errorf("tmux list-sessions: parse windows in %q: %w", line, err)
+			return nil, err
 		}
-		attached, err := strconv.Atoi(line[i2+1:])
-		if err != nil {
-			return nil, fmt.Errorf("tmux list-sessions: parse attached in %q: %w", line, err)
-		}
-		sessions = append(sessions, Session{
-			Name:     name,
-			Windows:  windows,
-			Attached: attached,
-		})
+		sessions = append(sessions, sess)
 	}
 	return sessions, nil
 }
 
+// Find returns the session with the exact given name by inspecting List().
+func (c *Client) Find(name string) (Session, bool, error) {
+	if name == "" {
+		return Session{}, false, nil
+	}
+	sessions, err := c.List()
+	if err != nil {
+		return Session{}, false, err
+	}
+	for _, s := range sessions {
+		if s.Name == name {
+			return s, true, nil
+		}
+	}
+	return Session{}, false, nil
+}
+
+// FindByID returns the session with the exact given stable session id
+// (<session_id>-<session_created>) by inspecting List().
+func (c *Client) FindByID(id string) (Session, bool, error) {
+	if id == "" {
+		return Session{}, false, nil
+	}
+	sessions, err := c.List()
+	if err != nil {
+		return Session{}, false, err
+	}
+	for _, s := range sessions {
+		if s.Key == id {
+			return s, true, nil
+		}
+	}
+	return Session{}, false, nil
+}
+
 // Exists reports whether name equals exactly one listed session name.
 func (c *Client) Exists(name string) (bool, error) {
-	if name == "" {
+	_, ok, err := c.Find(name)
+	return ok, err
+}
+
+func (c *Client) existsTmuxID(tmuxID string) (bool, error) {
+	if tmuxID == "" {
 		return false, nil
 	}
 	sessions, err := c.List()
@@ -158,62 +234,86 @@ func (c *Client) Exists(name string) (bool, error) {
 		return false, err
 	}
 	for _, s := range sessions {
-		if s.Name == name {
+		if s.TmuxID == tmuxID {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-// New creates a detached tmux session starting in $HOME and returns its name.
+// New creates a detached tmux session starting in $HOME and returns it.
 // If name is empty, tmux chooses the name automatically.
-func (c *Client) New(name string) (string, error) {
+func (c *Client) New(name string) (Session, error) {
 	if name != "" {
 		if !validNameRe.MatchString(name) {
-			return "", ErrInvalidName
+			return Session{}, ErrInvalidName
 		}
 		exists, err := c.Exists(name)
 		if err != nil {
-			return "", err
+			return Session{}, err
 		}
 		if exists {
-			return "", ErrExists
+			return Session{}, ErrExists
 		}
 	}
 
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("determine home directory: %w", err)
+		return Session{}, fmt.Errorf("determine home directory: %w", err)
 	}
 
 	args := []string{"new-session", "-d"}
 	if name != "" {
 		args = append(args, "-s", name)
 	}
-	args = append(args, "-c", home, "-P", "-F", "#{session_name}")
+	args = append(args, "-c", home, "-P", "-F", sessionListFormat)
 
 	stdout, stderr, err := c.run(args...)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && strings.Contains(stderr, "duplicate session") {
-			return "", ErrExists
+			return Session{}, ErrExists
 		}
-		return "", fmt.Errorf("tmux new-session: %w: %s", err, strings.TrimSpace(stderr))
+		return Session{}, fmt.Errorf("tmux new-session: %w: %s", err, strings.TrimSpace(stderr))
 	}
-	return strings.TrimRight(stdout, "\r\n"), nil
+	return parseSessionLine(strings.TrimRight(stdout, "\r\n"))
 }
 
-// Kill kills the session with the exact given name.
-func (c *Client) Kill(name string) error {
-	exists, err := c.Exists(name)
+// Rename renames the session identified by id to newName. Renaming to its
+// current name succeeds without error.
+func (c *Client) Rename(id, newName string) error {
+	if !validNameRe.MatchString(newName) {
+		return ErrInvalidName
+	}
+	sess, ok, err := c.FindByID(id)
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if !ok {
 		return ErrNotFound
 	}
+	if sess.Name == newName {
+		return nil
+	}
 
-	_, stderr, err := c.run("kill-session", "-t", "="+name)
+	_, stderr, err := c.run("rename-session", "-t", sess.TmuxID, "--", newName)
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if strings.Contains(stderr, "duplicate session") {
+				return ErrExists
+			}
+			if strings.Contains(stderr, "can't find session") || isNoServerErr(err, stderr) {
+				return ErrNotFound
+			}
+		}
+		return fmt.Errorf("tmux rename-session: %w: %s", err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func (c *Client) killTmuxID(tmuxID string) error {
+	_, stderr, err := c.run("kill-session", "-t", tmuxID)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && (strings.Contains(stderr, "can't find session") || isNoServerErr(err, stderr)) {
@@ -224,10 +324,52 @@ func (c *Client) Kill(name string) error {
 	return nil
 }
 
+// Kill kills the session with the exact given name.
+func (c *Client) Kill(name string) error {
+	sess, ok, err := c.Find(name)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrNotFound
+	}
+	return c.killTmuxID(sess.TmuxID)
+}
+
+// KillByID kills a session only when name and id refer to the exact same
+// session in a single List() snapshot. If neither exists it returns
+// ErrNotFound; in all other mismatch cases it returns ErrSessionChanged
+// without killing anything.
+func (c *Client) KillByID(name, id string) error {
+	sessions, err := c.List()
+	if err != nil {
+		return err
+	}
+	var byName, byID Session
+	var hasName, hasID bool
+	for _, s := range sessions {
+		if name != "" && s.Name == name {
+			byName = s
+			hasName = true
+		}
+		if id != "" && s.Key == id {
+			byID = s
+			hasID = true
+		}
+	}
+	if !hasName && !hasID {
+		return ErrNotFound
+	}
+	if !hasName || !hasID || byName.Key != byID.Key {
+		return ErrSessionChanged
+	}
+	return c.killTmuxID(byID.TmuxID)
+}
+
 // History captures up to 10000 lines of scrollback from the active pane of the
-// exact named session.
-func (c *Client) History(name string) (string, error) {
-	exists, err := c.Exists(name)
+// session identified by tmuxID (for example "$3").
+func (c *Client) History(tmuxID string) (string, error) {
+	exists, err := c.existsTmuxID(tmuxID)
 	if err != nil {
 		return "", err
 	}
@@ -235,7 +377,7 @@ func (c *Client) History(name string) (string, error) {
 		return "", ErrNotFound
 	}
 
-	stdout, stderr, err := c.run("capture-pane", "-p", "-J", "-S", "-10000", "-t", "="+name+":")
+	stdout, stderr, err := c.run("capture-pane", "-p", "-J", "-S", "-10000", "-t", tmuxID+":")
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && (strings.Contains(stderr, "can't find session") || isNoServerErr(err, stderr)) {
@@ -246,9 +388,10 @@ func (c *Client) History(name string) (string, error) {
 	return stdout, nil
 }
 
-// AttachCmd builds the exec.Cmd to attach to the exact named session inside a PTY.
-func (c *Client) AttachCmd(name string) *exec.Cmd {
-	cmd := exec.Command("tmux", c.baseArgs("attach-session", "-t", "="+name)...)
+// AttachCmd builds the exec.Cmd to attach to the session identified by tmuxID
+// (for example "$3") inside a PTY.
+func (c *Client) AttachCmd(tmuxID string) *exec.Cmd {
+	cmd := exec.Command("tmux", c.baseArgs("attach-session", "-t", tmuxID)...)
 	cmd.Env = cleanEnv("TERM=xterm-256color")
 	return cmd
 }
@@ -283,7 +426,7 @@ func parsePaneWheelState(out string) (paneWheelState, bool) {
 	}, true
 }
 
-func buildWheelSendKeysArgs(name string, up bool, n, width, height int) []string {
+func buildWheelSendKeysArgs(tmuxID string, up bool, n, width, height int) []string {
 	btn := 65
 	if up {
 		btn = 64
@@ -296,7 +439,7 @@ func buildWheelSendKeysArgs(name string, up bool, n, width, height int) []string
 		oneHex[i] = fmt.Sprintf("%02x", seq[i])
 	}
 	args := make([]string, 0, 4+len(oneHex)*n)
-	args = append(args, "send-keys", "-t", "="+name+":", "-H")
+	args = append(args, "send-keys", "-t", tmuxID+":", "-H")
 	for range n {
 		args = append(args, oneHex...)
 	}
@@ -304,15 +447,15 @@ func buildWheelSendKeysArgs(name string, up bool, n, width, height int) []string
 }
 
 // Wheel sends n SGR mouse-wheel events (up or down) to the active pane of the
-// exact named session, only when the pane's program has enabled mouse
-// reporting with SGR encoding and the pane is not in a tmux mode (such as
-// copy-mode).
-func (c *Client) Wheel(name string, up bool, n int) error {
-	if name == "" || n <= 0 {
+// session identified by tmuxID (for example "$3"), only when the pane's
+// program has enabled mouse reporting with SGR encoding and the pane is not in
+// a tmux mode (such as copy-mode).
+func (c *Client) Wheel(tmuxID string, up bool, n int) error {
+	if tmuxID == "" || n <= 0 {
 		return nil
 	}
 	stdout, stderr, err := c.run(
-		"display-message", "-p", "-t", "="+name+":",
+		"display-message", "-p", "-t", tmuxID+":",
 		"#{mouse_any_flag} #{mouse_sgr_flag} #{pane_in_mode} #{pane_width} #{pane_height}",
 	)
 	if err != nil {
@@ -322,7 +465,7 @@ func (c *Client) Wheel(name string, up bool, n int) error {
 	if !ok || st.mouseAny != 1 || st.mouseSGR != 1 || st.inMode != 0 || st.width <= 0 || st.height <= 0 {
 		return nil
 	}
-	args := buildWheelSendKeysArgs(name, up, n, st.width, st.height)
+	args := buildWheelSendKeysArgs(tmuxID, up, n, st.width, st.height)
 	_, stderr, err = c.run(args...)
 	if err != nil {
 		return fmt.Errorf("tmux send-keys: %w: %s", err, strings.TrimSpace(stderr))

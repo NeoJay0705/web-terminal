@@ -107,12 +107,12 @@ func TestNewListExistsKillExactMatch(t *testing.T) {
 
 	// Create named sessions.
 	got, err := c.New("build")
-	if err != nil || got != "build" {
-		t.Fatalf("New(build) = %q, %v", got, err)
+	if err != nil || got.Name != "build" || !strings.HasPrefix(got.TmuxID, "$") || got.Created <= 0 || got.Key != fmt.Sprintf("%s-%d", got.TmuxID, got.Created) {
+		t.Fatalf("New(build) = %+v, %v", got, err)
 	}
 	got, err = c.New("build-1")
-	if err != nil || got != "build-1" {
-		t.Fatalf("New(build-1) = %q, %v", got, err)
+	if err != nil || got.Name != "build-1" || got.Key == "" {
+		t.Fatalf("New(build-1) = %+v, %v", got, err)
 	}
 
 	// Duplicate rejected.
@@ -121,10 +121,11 @@ func TestNewListExistsKillExactMatch(t *testing.T) {
 	}
 
 	// Auto-named session (empty name).
-	autoName, err := c.New("")
-	if err != nil || autoName == "" {
-		t.Fatalf("New(\"\") = %q, %v", autoName, err)
+	autoSess, err := c.New("")
+	if err != nil || autoSess.Name == "" || autoSess.Key == "" {
+		t.Fatalf("New(\"\") = %+v, %v", autoSess, err)
 	}
+	autoName := autoSess.Name
 
 	// Exact match Exists.
 	if ok, err := c.Exists("buil"); err != nil || ok {
@@ -161,17 +162,17 @@ func TestEnvStripsTMUXAndAttachCmdArgs(t *testing.T) {
 	t.Setenv("TERM", "dumb")
 
 	// Operations must still work on our isolated socket despite bogus TMUX env.
-	name, err := c.New("env-test")
-	if err != nil || name != "env-test" {
-		t.Fatalf("New with TMUX env set: %q, %v", name, err)
+	sess, err := c.New("env-test")
+	if err != nil || sess.Name != "env-test" {
+		t.Fatalf("New with TMUX env set: %+v, %v", sess, err)
 	}
 	if ok, err := c.Exists("env-test"); err != nil || !ok {
 		t.Fatalf("Exists with TMUX env set: %v, %v", ok, err)
 	}
 
 	// Inspect AttachCmd args and env.
-	cmd := c.AttachCmd("env-test")
-	wantArgs := []string{"tmux", "-L", sock, "-u", "attach-session", "-t", "=env-test"}
+	cmd := c.AttachCmd(sess.TmuxID)
+	wantArgs := []string{"tmux", "-L", sock, "-u", "attach-session", "-t", sess.TmuxID}
 	if strings.Join(cmd.Args, "\x00") != strings.Join(wantArgs, "\x00") {
 		t.Fatalf("AttachCmd args = %v, want %v", cmd.Args, wantArgs)
 	}
@@ -189,8 +190,8 @@ func TestEnvStripsTMUXAndAttachCmdArgs(t *testing.T) {
 	}
 
 	// Default socket client omits -L (never executed here).
-	defCmd := (&tmux.Client{}).AttachCmd("work")
-	wantDef := []string{"tmux", "-u", "attach-session", "-t", "=work"}
+	defCmd := (&tmux.Client{}).AttachCmd("$3")
+	wantDef := []string{"tmux", "-u", "attach-session", "-t", "$3"}
 	if strings.Join(defCmd.Args, "\x00") != strings.Join(wantDef, "\x00") {
 		t.Fatalf("default AttachCmd args = %v, want %v", defCmd.Args, wantDef)
 	}
@@ -204,22 +205,23 @@ func TestHistoryBeforeAttach(t *testing.T) {
 	runIsolatedTmux(t, sock, tmpDir, "-f", "/dev/null", "new-session", "-d", "-s", "init-cfg")
 	runIsolatedTmux(t, sock, tmpDir, "set-option", "-g", "history-limit", "10000")
 
-	if _, err := c.New("hist"); err != nil {
+	histSess, err := c.New("hist")
+	if err != nil {
 		t.Fatalf("New(hist): %v", err)
 	}
 
 	// Produce 1600 lines including Chinese text before any attach.
 	// Split the sentinel token in printf so the echoed command line does not match it.
 	cmdStr := `for i in $(seq 1 1600); do printf 'HIST-%04d-測試\n' "$i"; done; printf 'HIST-DONE-%s\n' MARKER`
-	runIsolatedTmux(t, sock, tmpDir, "send-keys", "-t", "=hist:", cmdStr, "Enter")
+	runIsolatedTmux(t, sock, tmpDir, "send-keys", "-t", histSess.TmuxID+":", cmdStr, "Enter")
 
 	deadline := time.Now().Add(15 * time.Second)
 	var hist string
 	for time.Now().Before(deadline) {
 		var err error
-		hist, err = c.History("hist")
+		hist, err = c.History(histSess.TmuxID)
 		if err != nil {
-			t.Fatalf("History(hist): %v", err)
+			t.Fatalf("History(%s): %v", histSess.TmuxID, err)
 		}
 		if strings.Contains(hist, "HIST-DONE-MARKER") {
 			break
@@ -232,7 +234,166 @@ func TestHistoryBeforeAttach(t *testing.T) {
 		}
 	}
 
-	if _, err := c.History("missing"); !errors.Is(err, tmux.ErrNotFound) {
-		t.Fatalf("History(missing) = %v, want ErrNotFound", err)
+	if _, err := c.History("$9999"); !errors.Is(err, tmux.ErrNotFound) {
+		t.Fatalf("History($9999) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestListAndFind(t *testing.T) {
+	c, sock, tmpDir := isolatedTmux(t)
+
+	// Create a session with spaces and Unicode directly via tmux.
+	specialName := "my session 測試"
+	runIsolatedTmux(t, sock, tmpDir, "-f", "/dev/null", "new-session", "-d", "-s", specialName)
+
+	list, err := c.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("len(List) = %d, want 1 (%+v)", len(list), list)
+	}
+	s := list[0]
+	if s.Name != specialName {
+		t.Fatalf("Name = %q, want %q", s.Name, specialName)
+	}
+	if !strings.HasPrefix(s.TmuxID, "$") || s.Created <= 0 || s.Key != fmt.Sprintf("%s-%d", s.TmuxID, s.Created) {
+		t.Fatalf("unexpected id fields: %+v", s)
+	}
+	if s.Windows != 1 || s.Attached != 0 {
+		t.Fatalf("unexpected windows/attached: %+v", s)
+	}
+
+	byName, ok, err := c.Find(specialName)
+	if err != nil || !ok || byName.Key != s.Key {
+		t.Fatalf("Find(specialName) = (%+v, %v, %v), want %+v", byName, ok, err, s)
+	}
+	byID, ok, err := c.FindByID(s.Key)
+	if err != nil || !ok || byID.Name != specialName {
+		t.Fatalf("FindByID(%s) = (%+v, %v, %v), want %+v", s.Key, byID, ok, err, s)
+	}
+	if _, ok, err := c.FindByID("$9999-1"); err != nil || ok {
+		t.Fatalf("FindByID(missing) = (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
+func TestRename(t *testing.T) {
+	c, sock, tmpDir := isolatedTmux(t)
+
+	runIsolatedTmux(t, sock, tmpDir, "-f", "/dev/null", "new-session", "-d", "-s", "alpha", "--", "sleep", "60")
+	alpha, ok, err := c.Find("alpha")
+	if err != nil || !ok {
+		t.Fatalf("Find(alpha) = %+v, %v, %v", alpha, ok, err)
+	}
+	beta, err := c.New("beta")
+	if err != nil {
+		t.Fatalf("New(beta): %v", err)
+	}
+	pidBefore := strings.TrimSpace(runIsolatedTmux(t, sock, tmpDir, "display-message", "-p", "-t", alpha.TmuxID+":", "#{pane_pid}"))
+	if pidBefore == "" {
+		t.Fatal("empty pane_pid before rename")
+	}
+
+	// Invalid names -> ErrInvalidName (checked before existence).
+	for _, bad := range []string{"", "has space", "a.b", "a:b", "中文", strings.Repeat("a", 33)} {
+		if err := c.Rename("$9999-1", bad); !errors.Is(err, tmux.ErrInvalidName) {
+			t.Errorf("Rename(missing, %q) = %v, want ErrInvalidName", bad, err)
+		}
+	}
+
+	// Missing id -> ErrNotFound.
+	if err := c.Rename("$9999-1", "valid-name"); !errors.Is(err, tmux.ErrNotFound) {
+		t.Fatalf("Rename(missing) = %v, want ErrNotFound", err)
+	}
+
+	// Duplicate name -> ErrExists.
+	if err := c.Rename(alpha.Key, beta.Name); !errors.Is(err, tmux.ErrExists) {
+		t.Fatalf("Rename(alpha -> beta) = %v, want ErrExists", err)
+	}
+
+	// Same name -> succeeds without error.
+	if err := c.Rename(alpha.Key, "alpha"); err != nil {
+		t.Fatalf("Rename(alpha -> alpha) = %v, want nil", err)
+	}
+
+	// Rename ok: name changes, key/tmuxID and pane_pid stay unchanged.
+	if err := c.Rename(alpha.Key, "alpha-renamed"); err != nil {
+		t.Fatalf("Rename(alpha -> alpha-renamed) = %v", err)
+	}
+	after, ok, err := c.FindByID(alpha.Key)
+	if err != nil || !ok || after.Name != "alpha-renamed" || after.TmuxID != alpha.TmuxID {
+		t.Fatalf("after rename FindByID = (%+v, %v, %v)", after, ok, err)
+	}
+	if _, ok, err := c.Find("alpha"); err != nil || ok {
+		t.Fatalf("old name alpha still exists: ok=%v err=%v", ok, err)
+	}
+	pidAfter := strings.TrimSpace(runIsolatedTmux(t, sock, tmpDir, "display-message", "-p", "-t", alpha.TmuxID+":", "#{pane_pid}"))
+	if pidAfter != pidBefore {
+		t.Fatalf("pane_pid changed across rename: before=%s after=%s", pidBefore, pidAfter)
+	}
+
+	// Leading hyphen name is valid and must not be parsed as a flag by tmux.
+	if err := c.Rename(alpha.Key, "-leading-dash"); err != nil {
+		t.Fatalf("Rename to -leading-dash: %v", err)
+	}
+	afterDash, ok, err := c.FindByID(alpha.Key)
+	if err != nil || !ok || afterDash.Name != "-leading-dash" {
+		t.Fatalf("after leading-dash rename = (%+v, %v, %v)", afterDash, ok, err)
+	}
+}
+
+func TestKillByID(t *testing.T) {
+	c, _, _ := isolatedTmux(t)
+
+	s1, err := c.New("one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := c.New("two")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Neither exists -> ErrNotFound.
+	if err := c.KillByID("ghost", "$999-1"); !errors.Is(err, tmux.ErrNotFound) {
+		t.Fatalf("KillByID(neither) = %v, want ErrNotFound", err)
+	}
+
+	// Name belongs to another session -> ErrSessionChanged, both survive.
+	if err := c.KillByID("one", s2.Key); !errors.Is(err, tmux.ErrSessionChanged) {
+		t.Fatalf("KillByID(mismatched) = %v, want ErrSessionChanged", err)
+	}
+	if _, ok, _ := c.FindByID(s1.Key); !ok {
+		t.Fatal("s1 disappeared after mismatched KillByID")
+	}
+	if _, ok, _ := c.FindByID(s2.Key); !ok {
+		t.Fatal("s2 disappeared after mismatched KillByID")
+	}
+
+	// Name gone, id exists -> ErrSessionChanged, id survives.
+	if err := c.KillByID("old-name", s1.Key); !errors.Is(err, tmux.ErrSessionChanged) {
+		t.Fatalf("KillByID(name gone, id exists) = %v, want ErrSessionChanged", err)
+	}
+	if _, ok, _ := c.FindByID(s1.Key); !ok {
+		t.Fatal("s1 disappeared after name-gone KillByID")
+	}
+
+	// Name exists, id gone -> ErrSessionChanged, name survives.
+	if err := c.KillByID("one", "$999-1"); !errors.Is(err, tmux.ErrSessionChanged) {
+		t.Fatalf("KillByID(name exists, id gone) = %v, want ErrSessionChanged", err)
+	}
+	if _, ok, _ := c.FindByID(s1.Key); !ok {
+		t.Fatal("s1 disappeared after id-gone KillByID")
+	}
+
+	// Matching name and id -> kills s1, leaves s2.
+	if err := c.KillByID("one", s1.Key); err != nil {
+		t.Fatalf("KillByID(matching) = %v", err)
+	}
+	if _, ok, _ := c.FindByID(s1.Key); ok {
+		t.Fatal("s1 should have been killed")
+	}
+	if _, ok, _ := c.FindByID(s2.Key); !ok {
+		t.Fatal("s2 should still exist")
 	}
 }

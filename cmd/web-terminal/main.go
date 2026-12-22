@@ -197,12 +197,13 @@ func serve(args []string, geteuid func() int, stderr io.Writer) int {
 	// started after server.New succeeds and closed after Serve returns.
 	var worker *voice.Worker
 	opts := server.Options{
-		Port:   *port,
-		API:    tsapi.New(*socket),
-		Static: web.Static(),
-		Auth:   authMgr,
-		Tmux:   &tmux.Client{Socket: *tmuxSocket},
-		Logf:   log.Printf,
+		Port:     *port,
+		API:      tsapi.New(*socket),
+		Static:   web.Static(),
+		Auth:     authMgr,
+		Tmux:     &tmux.Client{Socket: *tmuxSocket},
+		StateDir: dir,
+		Logf:     log.Printf,
 	}
 	if agy := resolveAgy(*agyFlag, log.Printf); agy != "" {
 		worker = voice.NewWorker(voice.WorkerConfig{

@@ -131,7 +131,7 @@ func SetPassword(dir, password string) error {
 		return fmt.Errorf("encode password record: %w", err)
 	}
 	data = append(data, '\n')
-	return writeFileAtomic(dir, filepath.Join(dir, passwordFileName), data)
+	return WriteFileAtomic(dir, filepath.Join(dir, passwordFileName), data)
 }
 
 // LoginResult describes the outcome of a Login attempt.
@@ -291,7 +291,7 @@ func (m *Manager) saveSessionsLocked() error {
 		return fmt.Errorf("encode sessions: %w", err)
 	}
 	data = append(data, '\n')
-	return writeFileAtomic(m.dir, m.sessionsPath(), data)
+	return WriteFileAtomic(m.dir, m.sessionsPath(), data)
 }
 
 // Login checks rate-limit cooldown, verifies password against password.json,
@@ -455,7 +455,9 @@ func ensureDir(dir string) error {
 	return os.Chmod(dir, 0o700)
 }
 
-func writeFileAtomic(dir, path string, data []byte) error {
+// WriteFileAtomic ensures dir exists with mode 0700 and atomically writes data
+// to path with mode 0600 via a temporary file, fsync, and rename.
+func WriteFileAtomic(dir, path string, data []byte) error {
 	if err := ensureDir(dir); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}

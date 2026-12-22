@@ -59,6 +59,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 type sessionResponse struct {
+	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Windows int    `json:"windows"`
 	Others  int    `json:"others"`
@@ -71,15 +72,17 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	list = s.order.Apply(list)
 
 	tokHash := hashToken(auth.TokenFromRequest(r))
 	out := make([]sessionResponse, 0, len(list))
 	for _, sess := range list {
-		others := sess.Attached - s.attachedCount(sess.Name, tokHash)
+		others := sess.Attached - s.attachedCount(sess.Key, tokHash)
 		if others < 0 {
 			others = 0
 		}
 		out = append(out, sessionResponse{
+			ID:      sess.Key,
 			Name:    sess.Name,
 			Windows: sess.Windows,
 			Others:  others,
@@ -116,18 +119,99 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]string{"name": created})
+	writeJSON(w, http.StatusCreated, map[string]string{"id": created.Key, "name": created.Name})
+}
+
+func decodeStrictJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
+func (s *Server) handleRenameSession(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := decodeStrictJSON(r, &body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+
+	if err := s.tmux.Rename(body.ID, body.Name); err != nil {
+		switch {
+		case errors.Is(err, tmux.ErrInvalidName):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid name"})
+		case errors.Is(err, tmux.ErrNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		case errors.Is(err, tmux.ErrExists):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "exists"})
+		default:
+			s.logf("rename session %q error: %v", body.ID, err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		}
+		return
+	}
+
+	s.notifyRename(body.ID, body.Name)
+	writeJSON(w, http.StatusOK, map[string]string{"id": body.ID, "name": body.Name})
+}
+
+func (s *Server) handlePutSessionOrder(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decodeStrictJSON(r, &body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+
+	if err := s.order.Set(body.IDs, s.tmux.List); err != nil {
+		if errors.Is(err, errInvalidOrder) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid order"})
+			return
+		}
+		s.logf("save session order error: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if err := s.tmux.Kill(name); err != nil {
-		if errors.Is(err, tmux.ErrNotFound) {
+	id := r.URL.Query().Get("id")
+	var err error
+	if id != "" {
+		err = s.tmux.KillByID(name, id)
+	} else {
+		err = s.tmux.Kill(name)
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, tmux.ErrNotFound):
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
-			return
+		case errors.Is(err, tmux.ErrSessionChanged):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "session changed"})
+		default:
+			s.logf("delete session %q error: %v", name, err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		}
-		s.logf("delete session %q error: %v", name, err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -135,7 +219,17 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSessionHistory(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	hist, err := s.tmux.History(name)
+	sess, ok, err := s.tmux.Find(name)
+	if err != nil {
+		s.logf("history %q error: %v", name, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	hist, err := s.tmux.History(sess.TmuxID)
 	if err != nil {
 		if errors.Is(err, tmux.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})

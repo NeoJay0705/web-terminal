@@ -71,7 +71,7 @@ func TestBuildWheelSendKeysArgs(t *testing.T) {
 	}{
 		{
 			name:      "up_3_80x23",
-			sess:      "work",
+			sess:      "$0",
 			up:        true,
 			n:         3,
 			width:     80,
@@ -80,7 +80,7 @@ func TestBuildWheelSendKeysArgs(t *testing.T) {
 		},
 		{
 			name:      "down_2_81x24",
-			sess:      "work-1",
+			sess:      "$12",
 			up:        false,
 			n:         2,
 			width:     81,
@@ -89,7 +89,7 @@ func TestBuildWheelSendKeysArgs(t *testing.T) {
 		},
 		{
 			name:      "up_1_1x1",
-			sess:      "tiny",
+			sess:      "$3",
 			up:        true,
 			n:         1,
 			width:     1,
@@ -101,7 +101,7 @@ func TestBuildWheelSendKeysArgs(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			args := buildWheelSendKeysArgs(tc.sess, tc.up, tc.n, tc.width, tc.height)
-			wantPrefix := []string{"send-keys", "-t", "=" + tc.sess + ":", "-H"}
+			wantPrefix := []string{"send-keys", "-t", tc.sess + ":", "-H"}
 			if len(args) < len(wantPrefix) || !reflect.DeepEqual(args[:len(wantPrefix)], wantPrefix) {
 				t.Fatalf("args prefix = %v, want %v", args, wantPrefix)
 			}
