@@ -975,67 +975,17 @@ async function viewStill(page) {
 
 const PHONE = { viewport: { width: 412, height: 800 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2.625 };
 
-test('12. M1 mouse: the scrolled view never takes the focus from the compose box or a dialog', async () => {
-  const sess = trackSession('t4-draft-mouse');
+test('12. M1: a dialog that opens while the history is loading keeps the focus', async () => {
+  const sess = trackSession('t4-dialog');
   const logFile = startScrollableRecorderSession(sess, tmpDir, 300);
 
   const context = await fullBrowser.newContext({ viewport: { width: 1280, height: 800 } });
   await context.addInitScript(CSP_HOOK);
   const page = await context.newPage();
   const bad = watch(page);
-  const view = page.locator('#copyView');
-  const cin = page.locator('#cin');
-  const done = page.locator('#copyDoneBtn');
 
   await loginAndAttach(page, sess);
   await expect.poll(async () => (await rowsOf(page)).some((r) => r.includes('LINE-300'))).toBe(true);
-  const { x, y } = await termCenter(page);
-
-  await cin.click();
-  await page.keyboard.type('please delete ');
-  await page.mouse.move(x, y);
-  await page.mouse.wheel(0, -120);
-  await expect(view).toBeVisible();
-  await expect(page.locator('#copyText')).toContainText('LINE-001');
-  await page.keyboard.type('nothing');
-  await page.keyboard.press('Enter');
-  await expect(cin).toHaveValue('please delete nothing\n');
-  expect(await focused(page)).toBe('cin');
-
-  await done.click();
-  await expect(view).toBeHidden();
-  expect(await focused(page), 'after 回到最新').toBe('cin');
-
-  // Automatic close by scrolling back to the bottom.
-  await sleep(350); // quiet period after a close
-  await page.mouse.move(x, y); // the click left the pointer on the bar
-  await page.mouse.wheel(0, -120);
-  await expect(view).toBeVisible();
-  await page.mouse.wheel(0, 100_000);
-  await expect(view).toBeHidden();
-  expect(await focused(page), 'after automatic close').toBe('cin');
-
-  // Opening by the 歷史 button (loading state included).
-  await page.locator('#historyBtn').click();
-  await expect(page.locator('#copyText')).toContainText('LINE-001');
-  expect(await focused(page), 'after 歷史').toBe('cin');
-  await done.click();
-  await expect(cin).toHaveValue('please delete nothing\n');
-
-  // Unchanged elsewhere: the terminal gets the focus on open, after a selection and on close.
-  await page.locator('#term').click();
-  await page.locator('#historyBtn').click();
-  await expect(page.locator('#copyText')).toContainText('LINE-001');
-  await expect.poll(() => focused(page)).toBe('terminal');
-  const box = await page.locator('#copyText').boundingBox();
-  await page.mouse.move(box.x + 10, box.y + 12);
-  await page.mouse.down();
-  await page.mouse.move(box.x + 220, box.y + 42, { steps: 5 });
-  await page.mouse.up();
-  await expect.poll(() => focused(page)).toBe('terminal');
-  await done.click();
-  await expect(view).toBeHidden();
-  await expect.poll(() => focused(page)).toBe('terminal');
 
   // A dialog is open when the history arrives.
   let release = null;
@@ -1061,54 +1011,191 @@ test('12. M1 mouse: the scrolled view never takes the focus from the compose box
   killSessionSafe(sess);
 });
 
-test('13. M1 touch: a finger scroll, 歷史 and 回到最新 leave the focus and the draft in the compose box', async () => {
-  const sess = trackSession('t4-draft-touch');
+// N1: who has the focus after each way of using the scrolled view.
+const DRAFT = 'please delete ';
+const CARET = 7; // the cursor sits in the middle of the draft
+const TYPED = 'ab中文'; // typed at the terminal
+
+const viewText = (page) => page.locator('#copyText');
+
+async function preCenter(page) {
+  const box = await viewText(page).boundingBox();
+  return { x: Math.round(box.x + 40), y: Math.round(box.y + box.height / 2) };
+}
+
+async function waitScrolledBelow(page, top) {
+  await expect.poll(() => scrollTopOfView(page)).toBeLessThan(top);
+}
+
+// A drag selection with its automatic copy; 'outside' releases over the compose box.
+async function dragSelect(page, outside) {
+  await page.evaluate(() => navigator.clipboard.writeText(''));
+  await page.evaluate(() => {
+    document.addEventListener('pointerup', () => { window.__selected = String(window.getSelection()); }, { capture: true, once: true });
+  });
+  const box = await viewText(page).boundingBox();
+  await page.mouse.move(box.x + 10, box.y + 12);
+  await page.mouse.down();
+  let to = { x: box.x + 220, y: box.y + 42 };
+  if (outside) {
+    const cin = await page.locator('#cin').boundingBox();
+    to = { x: cin.x + 100, y: cin.y + cin.height / 2 };
+  }
+  await page.mouse.move(to.x, to.y, { steps: 5 });
+  await page.mouse.up();
+  const selected = await page.evaluate(() => window.__selected);
+  expect(selected, 'the drag selected text').toContain('LINE-');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText()), { message: 'clipboard' }).toBe(selected);
+}
+
+// open: the view is opened before the action (by wheel or finger, which keep the focus).
+const MOUSE_ACTIONS = [
+  { name: 'wheel over the terminal opens the view', run: async ({ openView }) => openView() },
+  { name: 'wheel inside the open view', open: true, run: async ({ page }) => {
+    const before = await scrollTopOfView(page);
+    const { x, y } = await preCenter(page);
+    await page.mouse.move(x, y);
+    await page.mouse.wheel(0, -240);
+    await waitScrolledBelow(page, before);
+  } },
+  { name: 'button 歷史', run: async ({ page }) => {
+    await page.locator('#historyBtn').click();
+    await expect(viewText(page)).toContainText('LINE-001');
+  } },
+  { name: 'click on the text of the view', open: true, run: async ({ page }) => {
+    const { x, y } = await preCenter(page);
+    await page.mouse.click(x, y);
+  } },
+  { name: 'click on the bar of the view', open: true, run: async ({ page }) => page.locator('#copyView .bar span').click() },
+  { name: 'drag selection in the view', open: true, run: async ({ page }) => dragSelect(page, false) },
+  { name: 'drag selection released outside the view', open: true, run: async ({ page }) => dragSelect(page, true) },
+  { name: 'button 回到最新', open: true, run: async ({ page }) => {
+    await page.locator('#copyDoneBtn').click();
+    await expect(page.locator('#copyView')).toBeHidden();
+  } },
+  { name: 'closing by scrolling back to the bottom', open: true, run: async ({ page }) => {
+    const { x, y } = await preCenter(page);
+    await page.mouse.move(x, y);
+    await page.mouse.wheel(0, 100_000);
+    await expect(page.locator('#copyView')).toBeHidden();
+  } },
+];
+
+const TOUCH_ACTIONS = [
+  { name: 'finger scroll opens the view', run: async ({ openView }) => openView() },
+  { name: 'finger scroll inside the view', open: true, run: async ({ page, swipe }) => {
+    const before = await scrollTopOfView(page);
+    await swipe('down');
+    await waitScrolledBelow(page, before);
+  } },
+  { name: 'tap on the text of the view', open: true, run: async ({ page }) => {
+    const { x, y } = await preCenter(page);
+    await page.touchscreen.tap(x, y);
+  } },
+  { name: 'tap on the bar of the view', open: true, run: async ({ page }) => page.locator('#copyView .bar span').tap() },
+  { name: 'button 歷史', run: async ({ page }) => {
+    await page.locator('#historyBtn').tap();
+    await expect(viewText(page)).toContainText('LINE-001');
+  } },
+  { name: 'button 回到最新', open: true, run: async ({ page }) => {
+    await page.locator('#copyDoneBtn').tap();
+    await expect(page.locator('#copyView')).toBeHidden();
+  } },
+  { name: 'closing by scrolling back to the bottom with the finger', open: true, run: async ({ page, swipe }) => {
+    for (let i = 0; i < 10 && await page.locator('#copyView').isVisible(); i++) {
+      await swipe('up');
+      await sleep(250);
+    }
+    await expect(page.locator('#copyView')).toBeHidden();
+  } },
+];
+
+test('13. N1: a press in the scrolled view leaves the focus where it was (draft in the compose box, or terminal)', async () => {
+  test.setTimeout(300_000);
+  const sess = trackSession('t4-focus-table');
   const logFile = startScrollableRecorderSession(sess, tmpDir, 300);
+  const failures = [];
 
-  const context = await fullBrowser.newContext(PHONE);
-  await context.addInitScript(CSP_HOOK);
-  const page = await context.newPage();
-  const bad = watch(page);
-  const cdp = await context.newCDPSession(page);
-  const view = page.locator('#copyView');
-  const cin = page.locator('#cin');
+  for (const mode of ['mouse', 'touch']) {
+    const touch = mode === 'touch';
+    const context = await fullBrowser.newContext(touch ? PHONE
+      : { viewport: { width: 1280, height: 800 }, permissions: ['clipboard-write', 'clipboard-read'] });
+    await context.addInitScript(CSP_HOOK);
+    const page = await context.newPage();
+    const bad = watch(page);
+    const cdp = touch ? await context.newCDPSession(page) : null;
+    const press = (selector) => (touch ? page.locator(selector).tap() : page.locator(selector).click());
 
-  await loginAndAttach(page, sess);
-  await expect.poll(async () => (await rowsOf(page)).some((r) => r.includes('LINE-300'))).toBe(true);
-  const { box, x } = await termCenter(page);
-  const top = Math.round(box.y + 40);
-  const bottom = Math.round(box.y + box.height - 30);
+    for (const start of ['compose box', 'terminal']) {
+      for (const action of touch ? TOUCH_ACTIONS : MOUSE_ACTIONS) {
+        const name = `${mode} | focus in the ${start} | ${action.name}`;
+        await test.step(name, async () => {
+          try {
+            await loginAndAttach(page, sess); // a fresh page: nothing is left of the combination before
+            await expect.poll(async () => (await rowsOf(page)).some((r) => r.includes('LINE-300'))).toBe(true);
+            const { box, x, y } = await termCenter(page);
+            const swipe = async (dir) => {
+              const ends = [Math.round(box.y + 60), Math.round(box.y + box.height - 30)];
+              await swipeDown(cdp, x, ...(dir === 'down' ? ends : ends.reverse()));
+              await viewStill(page).catch(() => {});
+            };
+            const openView = async () => {
+              if (touch) await swipe('down');
+              else {
+                await page.mouse.move(x, y);
+                await page.mouse.wheel(0, -240);
+              }
+              await expect(viewText(page)).toContainText('LINE-001');
+              await viewStill(page);
+            };
 
-  await cin.tap();
-  await page.keyboard.type('please delete ');
-  await swipeDown(cdp, x, top, bottom);
-  await expect(view).toBeVisible();
-  await expect(page.locator('#copyText')).toContainText('LINE-001');
-  const opened = await scrollTopOfView(page);
-  await swipeDown(cdp, x, top + 60, bottom); // a second gesture, inside the view
-  await expect.poll(() => scrollTopOfView(page)).toBeLessThan(opened);
-  await page.keyboard.type('nothing');
-  await page.keyboard.press('Enter');
-  await expect(cin).toHaveValue('please delete nothing\n');
-  expect(await focused(page)).toBe('cin');
+            if (start === 'compose box') {
+              await press('#cin');
+              await page.locator('#cin').fill(DRAFT);
+              await page.locator('#cin').evaluate((el, at) => el.setSelectionRange(at, at), CARET);
+              expect(await focused(page)).toBe('cin');
+            } else {
+              await press('#term');
+              await expect.poll(() => focused(page)).toBe('terminal');
+            }
+            const offset = readFileSync(logFile).length;
+            const received = () => readFileSync(logFile).subarray(offset).toString('utf8');
+            if (action.open) await openView();
 
-  await page.locator('#copyDoneBtn').tap();
-  await expect(view).toBeHidden();
-  expect(await focused(page), 'after 回到最新').toBe('cin');
+            await action.run({ page, openView, swipe });
+            await sleep(200); // the next text is typed by a person, not in the same instant as the release
 
-  await page.locator('#historyBtn').tap();
-  await expect(page.locator('#copyText')).toContainText('LINE-001');
-  expect(await focused(page), 'after 歷史').toBe('cin');
-  await page.locator('#copyDoneBtn').tap();
-  await expect(cin).toHaveValue('please delete nothing\n');
+            if (start === 'compose box') {
+              await page.keyboard.type('XY\n');
+              await sleep(250);
+              expect({ focus: await focused(page), draft: await page.locator('#cin').inputValue(), program: received() })
+                .toEqual({ focus: 'cin', draft: `${DRAFT.slice(0, CARET)}XY\n${DRAFT.slice(CARET)}`, program: '' });
+              expect(await page.locator('#cin').evaluate((el) => el.selectionStart)).toBe(CARET + 3);
+            } else {
+              await page.keyboard.type(TYPED);
+              await expect.poll(received, { timeout: 3000 }).toBe(TYPED);
+              await sleep(150);
+              expect(received()).toBe(TYPED);
+              await expect(page.locator('#cin')).toHaveValue('');
+            }
+            console.log(`N1 pass  ${name}`);
+          } catch (e) {
+            const why = String(e.message).replace(/\x1b\[[0-9;]*m/g, '').split('\n').slice(0, 12).join(' / ');
+            console.log(`N1 FAIL  ${name}: ${why}`);
+            failures.push(name);
+          }
+        });
+      }
+    }
+    expect(bad).toEqual([]);
+    await context.close();
+  }
 
-  expect(readFileSync(logFile).length, 'the program received nothing').toBe(0);
-  expect(bad).toEqual([]);
-  await context.close();
+  expect(failures).toEqual([]);
   killSessionSafe(sess);
 });
 
-test('14. m4 touch: a tap in the view focuses the terminal and keeps the view; selection and scroll do not', async () => {
+test('14. m4 touch: with no field focused a tap in the view focuses the terminal; a tap on a selection only clears it', async () => {
   const sess = trackSession('t4-tap');
   const logFile = startScrollableRecorderSession(sess, tmpDir, 300);
 
@@ -1141,18 +1228,10 @@ test('14. m4 touch: a tap in the view focuses the terminal and keeps the view; s
   await page.locator('#historyBtn').tap();
   await expect(page.locator('#copyText')).toContainText('LINE-001');
 
-  // A finger scroll is not a tap: the compose box keeps the focus.
-  await page.locator('#cin').tap();
-  const before = await scrollTopOfView(page);
-  await swipeDown(cdp, x, Math.round(box.y + 40), Math.round(box.y + box.height - 30));
-  await expect.poll(() => scrollTopOfView(page)).toBeLessThan(before);
-  expect(await focused(page)).toBe('cin');
-  await expect(view).toBeVisible();
-
-  // A tap that only clears a selection does not focus. Headless Chromium selects nothing
-  // on a long press, so the selection a long press leaves is made here.
-  await page.evaluate(() => document.activeElement.blur());
-  await page.evaluate(() => {
+  // A tap that only clears a selection: with nothing focused before, nothing is focused;
+  // with the compose box focused before, it gets the focus back. Headless Chromium selects
+  // nothing on a long press, so the selection a long press leaves is made here.
+  const selectInView = () => page.evaluate(() => {
     const range = document.createRange();
     const node = document.getElementById('copyText').firstChild;
     range.setStart(node, 0);
@@ -1160,18 +1239,22 @@ test('14. m4 touch: a tap in the view focuses the terminal and keeps the view; s
     window.getSelection().removeAllRanges(); // addRange is ignored while a caret range exists
     window.getSelection().addRange(range);
   });
-  expect(await selectedText(page)).not.toBe('');
-  await viewStill(page); // a tap during a fling only stops it
-  await page.touchscreen.tap(Math.round(box.x + box.width - 20), y + 80);
-  await expect.poll(() => selectedText(page)).toBe('');
-  expect(await focused(page), 'tap that cleared a selection').not.toBe('terminal');
-  await expect(view).toBeVisible();
+  const tapToClear = async () => {
+    await selectInView();
+    expect(await selectedText(page)).not.toBe('');
+    await page.touchscreen.tap(Math.round(box.x + box.width - 20), y + 80);
+    await expect.poll(() => selectedText(page)).toBe('');
+    await expect(view).toBeVisible();
+  };
+  await page.evaluate(() => document.activeElement.blur());
+  await tapToClear();
+  expect(await focused(page), 'tap that cleared a selection').toBe('body');
 
-  // A deliberate tap may take the focus from the compose box.
   await page.locator('#cin').tap();
-  await page.touchscreen.tap(x, y);
-  await expect.poll(() => focused(page)).toBe('terminal');
-  await expect(view).toBeVisible();
+  await selectInView();
+  expect(await focused(page), 'the compose box is focused when the press starts').toBe('cin');
+  await tapToClear();
+  expect(await focused(page), 'tap that cleared a selection, from the compose box').toBe('cin');
 
   expect(readFileSync(logFile).equals(want), 'the taps sent nothing').toBe(true);
   expect(bad).toEqual([]);

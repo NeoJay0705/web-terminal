@@ -268,13 +268,20 @@ function cellHeight() {
 const isFinePointer = () => matchMedia('(pointer: fine)').matches;
 const focusTermIfDesktop = () => { if (isFinePointer() && state.term) state.term.focus(); };
 
-// The scrolled view must not take the focus from a field of the page or from a dialog.
-function focusIsTaken() {
-  if (document.querySelector('.modal:not(.hidden)')) return true;
+// The focused field of the page, if any (the terminal's own textarea is not one).
+function focusedField() {
   const el = document.activeElement;
-  return !!el && el.matches('input, textarea, select') && el !== (state.term && state.term.textarea);
+  return el && el.matches('input, textarea, select') && el !== (state.term && state.term.textarea) ? el : null;
 }
+
+// The scrolled view must not take the focus from a field of the page or from a dialog.
+const focusIsTaken = () => !!document.querySelector('.modal:not(.hidden)') || !!focusedField();
 const focusTermFromView = () => { if (!focusIsTaken() && state.term) state.term.focus(); };
+// After a press in the view: back to the page field it started in, else to the terminal.
+const focusAfterPress = (field) => {
+  if (field && !focusIsTaken()) field.focus({ preventScroll: true });
+  else focusTermFromView();
+};
 const focusTermFromViewIfDesktop = () => { if (isFinePointer()) focusTermFromView(); };
 const isAtBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
 
@@ -1118,10 +1125,8 @@ function setupUi() {
   applyTheme(currentTheme, { doc: document }); // normally already done by theme-init.js
   updateThemeBtn();
   $('historyBtn').addEventListener('click', openHistory);
-  // Pressing a button of the view must not take the focus from a field either.
-  for (const id of ['historyBtn', 'copyDoneBtn']) {
-    $(id).addEventListener('mousedown', (e) => { if (focusIsTaken()) e.preventDefault(); });
-  }
+  // Pressing a button of the view never moves the focus (from a field or the terminal).
+  for (const id of ['historyBtn', 'copyDoneBtn']) noFocus($(id));
   $('copyDoneBtn').addEventListener('click', () => scrollView.back());
   $('copyText').addEventListener('scroll', () => scrollView.scrolled(isAtBottom($('copyText'))), { passive: true });
   $('newBtn').addEventListener('click', openNew);
@@ -1218,24 +1223,29 @@ function setupClipboard() {
       viewMouseDown = true;
     }
   });
+  // What a press in the view started with, read before the browser blurs the field.
+  let press = null;
+  $('copyView').addEventListener('pointerdown', (e) => {
+    press = { field: focusedField(), tap: e.pointerType === 'touch' && !hasViewSelection() };
+  });
   document.addEventListener('pointercancel', () => {
     selSource = null;
     viewMouseDown = false;
+    press = null;
   });
   window.addEventListener('blur', () => {
     selSource = null;
     viewMouseDown = false;
+    press = null;
   });
-  // A finger tap in the view focuses the terminal (keyboard, dictation); the view stays open.
-  // A scroll or a long press fires no click; a tap on a selection only clears it.
-  let tapInView = false;
-  $('copyView').addEventListener('pointerdown', (e) => {
-    tapInView = e.pointerType === 'touch' && !hasViewSelection() && !e.target.closest('button');
-  });
-  $('copyView').addEventListener('click', () => {
-    const tapped = tapInView;
-    tapInView = false;
-    if (tapped && !hasViewSelection() && state.term) state.term.focus(); // may leave the compose box
+  // A finger tap in the view gives the focus back to the field, else to the terminal
+  // (keyboard, dictation); the view stays open. A scroll or a long press fires no click;
+  // without a field, a tap on a selection only clears it. A mouse press ends at pointerup.
+  $('copyView').addEventListener('click', (e) => {
+    const p = press;
+    press = null;
+    if (!p || e.target.closest('button')) return;
+    if (p.field || (p.tap && !hasViewSelection())) focusAfterPress(p.field);
   });
   document.addEventListener('pointerup', (e) => {
     if (e.pointerType === 'mouse') viewMouseDown = false;
@@ -1243,6 +1253,11 @@ function setupClipboard() {
     const src = selSource;
     selSource = null;
     if (e.pointerType !== 'mouse') return;
+    let field = null;
+    if (src === 'copyView') {
+      field = press && press.field;
+      press = null;
+    }
     setTimeout(() => {
       if (src === 'term') {
         const text = state.term ? state.term.getSelection() : '';
@@ -1250,8 +1265,8 @@ function setupClipboard() {
       } else {
         const text = hasViewSelection() ? window.getSelection().toString() : '';
         if (text) copier.fromUser(text, 'select');
-        // Return the focus to the terminal after a mouse release in the view so IME typing is not lost (P21).
-        focusTermFromView();
+        // Give the focus back after the copy; without a field the terminal gets it, so IME typing is not lost (P21).
+        focusAfterPress(field);
       }
     }, 0);
   });
