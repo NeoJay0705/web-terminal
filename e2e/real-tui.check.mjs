@@ -57,8 +57,89 @@ function tmux(...args) {
   });
 }
 
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const rparen = stat.lastIndexOf(')');
+    if (rparen >= 0 && stat[rparen + 2] === 'Z') return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function panePidsFor(...listPanesArgs) {
+  if (!SOCK() || !TMUX_TMPDIR()) return [];
+  const r = spawnSync('tmux', ['-L', SOCK(), 'list-panes', ...listPanesArgs, '-F', '#{pane_pid}'], {
+    env: cleanTmuxEnv(),
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (r.status !== 0 || !r.stdout) return [];
+  return r.stdout.split('\n').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 1);
+}
+
+function collectDescendantPids(rootPids) {
+  const roots = rootPids.filter((p) => Number.isInteger(p) && p > 1 && p !== process.pid);
+  if (roots.length === 0) return [];
+  const childrenByParent = new Map();
+  const r = spawnSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (r.status === 0 && r.stdout) {
+    for (const line of r.stdout.split('\n')) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const ppid = Number(m[2]);
+      if (!childrenByParent.has(ppid)) childrenByParent.set(ppid, []);
+      childrenByParent.get(ppid).push(pid);
+    }
+  }
+  const collected = new Set();
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (collected.has(cur) || cur <= 1 || cur === process.pid) continue;
+    collected.add(cur);
+    for (const ch of childrenByParent.get(cur) || []) {
+      if (!collected.has(ch)) queue.push(ch);
+    }
+  }
+  return [...collected];
+}
+
+function waitOrKillPidsSync(pids, timeoutMs = 5000) {
+  if (!pids.length) return;
+  let alive = pids.filter(isPidAlive);
+  const deadline = Date.now() + timeoutMs;
+  while (alive.length > 0 && Date.now() < deadline) {
+    sleepSync(50);
+    alive = alive.filter(isPidAlive);
+  }
+  if (alive.length > 0) {
+    for (const pid of alive) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+    const killDeadline = Date.now() + 1000;
+    while (alive.length > 0 && Date.now() < killDeadline) {
+      sleepSync(50);
+      alive = alive.filter(isPidAlive);
+    }
+  }
+}
+
 function killSessionSafe(name) {
+  const pids = collectDescendantPids(panePidsFor('-s', '-t', `=${name}`));
   try { tmux('kill-session', '-t', `=${name}`); } catch { /* already gone */ }
+  waitOrKillPidsSync(pids, 5000);
 }
 
 function windowSizeOf(sess) {
@@ -300,9 +381,9 @@ function cleanupAllSync() {
   cleanedUp = true;
   // Stop ONLY the test tmux server through its own test socket.
   if (SOCK() && TMUX_TMPDIR()) {
+    const pids = collectDescendantPids(panePidsFor('-a'));
     spawnSync('tmux', ['-L', SOCK(), 'kill-server'], { env: cleanTmuxEnv(), stdio: 'ignore' });
-    // Give child processes a moment to exit before deleting tmpDir.
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    waitOrKillPidsSync(pids, 5000);
   }
   if (tmpDir && existsSync(tmpDir)) {
     // rmSync recursive does not follow symlinks, so user's login file is untouched.
@@ -468,8 +549,17 @@ test.describe('Real TUI checks (Pi, agy, bash)', () => {
   test.afterAll(() => {
     cleanupAllSync();
     const tmpStillExists = existsSync(tmpDir);
-    record('Teardown: private temp directory removed', `exists=${tmpStillExists}`);
+    sleepSync(1000);
+    const tmpReappeared = existsSync(tmpDir);
+    record(
+      'Teardown: private temp directory removed and does not reappear within 1 s',
+      `exists=${tmpStillExists} after1s=${tmpReappeared}`,
+    );
+    if (tmpReappeared) {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
     expect(tmpStillExists, 'temp directory must be gone after teardown').toBe(false);
+    expect(tmpReappeared, 'temp directory must not reappear within 1 s').toBe(false);
 
     if (userLoginBefore) {
       const after = statSync(userLoginPath);
@@ -614,9 +704,11 @@ test.describe('Real TUI checks (Pi, agy, bash)', () => {
         await openByWheel();
         await page.keyboard.press('Home');
         await expect.poll(() => page.evaluate(() => document.getElementById('copyText').scrollTop)).toBe(0);
+        const measuredScrollTop = await page.evaluate(() => document.getElementById('copyText').scrollTop);
         const histText = await page.locator('#copyText').textContent();
         const hasFirst = firstLineRe.test(histText);
-        record(`R2 ${label}: wheel opens view and scrolls to ${firstLineDesc}`, `visible=${hasFirst} scrollTop=0`);
+        record(`R2 ${label}: wheel opens view and scrolls to ${firstLineDesc}`, `visible=${hasFirst} scrollTop=${measuredScrollTop}`);
+        expect(measuredScrollTop).toBe(0);
         expect(hasFirst).toBe(true);
 
         // 2a. Type abc中文 with keyboard while scrolled.
