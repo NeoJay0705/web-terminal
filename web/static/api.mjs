@@ -138,8 +138,18 @@ export const api = {
   async createSession(name) {
     return okJson(await request('POST', '/api/sessions', name ? { name } : {}));
   },
-  async deleteSession(name) {
-    const r = await request('DELETE', `/api/sessions/${enc(name)}`);
+  async renameSession(oldName, id, newName) {
+    return okJson(await request('PATCH', `/api/sessions/${enc(oldName)}`, { id, name: newName }));
+  },
+  async saveSessionOrder(ids) {
+    const r = await request('PUT', '/api/sessions/order', { ids });
+    if (!r.ok) throw new ApiError(r.status, await readJson(r));
+  },
+  async deleteSession(name, id) {
+    const path = id
+      ? `/api/sessions/${enc(name)}?id=${enc(id)}`
+      : `/api/sessions/${enc(name)}`;
+    const r = await request('DELETE', path);
     if (!r.ok && r.status !== 404) throw new ApiError(r.status, await readJson(r));
   },
   async history(name, id) {

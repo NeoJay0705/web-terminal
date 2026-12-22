@@ -90,6 +90,12 @@
 <aside id="drawer" class="hidden">
   <h2>Sessions（tmux）</h2>
   <div id="sessList"></div>
+  <div class="font-ctl">
+    <span>字級</span>
+    <button id="fontDec" type="button" title="縮小字級">A−</button>
+    <span id="fontVal">13</span>
+    <button id="fontInc" type="button" title="放大字級">A＋</button>
+  </div>
   <div class="foot">
     <button id="newBtn" type="button">＋ 開新</button>
     <button id="logoutBtn" type="button">登出</button>
@@ -104,6 +110,17 @@
     <div id="newErr" class="err hidden"></div>
     <div class="row"><button id="newCancel" type="button">取消</button>
       <button id="newOk" class="primary">建立</button></div>
+  </form>
+</div>
+
+<!-- rename session modal -->
+<div id="renameModal" class="modal hidden">
+  <form id="renameForm" class="card">
+    <h1 id="renameTitle"></h1>
+    <input id="renameName" placeholder="新名稱" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <div id="renameErr" class="err hidden"></div>
+    <div class="row"><button id="renameCancel" type="button">取消</button>
+      <button id="renameOk" class="primary">改名</button></div>
   </form>
 </div>
 

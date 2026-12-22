@@ -54,11 +54,12 @@ const encoder = new TextEncoder();
 
 // opts: api, getSize() -> {cols, rows}, onData(Uint8Array), onReset(),
 //       onStatus('connecting'|'connected'|'retrying'|'failed'), onAuthLost(), onGone(msg),
-//       onScrollback()
+//       onScrollback(), onSession(name)
 export class Connection {
   constructor(opts) {
     this.o = opts;
     this.name = null;
+    this.id = null;
     this.active = false;
     this.ws = null;
     this.attempt = 0;
@@ -76,9 +77,10 @@ export class Connection {
     return !!this.ws && this.ws.readyState === 1;
   }
 
-  attach(name) {
+  attach(name, id = null) {
     this.detach();
     this.name = name;
+    this.id = id || null;
     this.active = true;
     this.attempt = 0;
     this.failed = false;
@@ -89,6 +91,7 @@ export class Connection {
   detach() {
     this.active = false;
     this.name = null;
+    this.id = null;
     this.run++;
     clearTimeout(this.timer);
     this.timer = null;
@@ -183,6 +186,10 @@ export class Connection {
         if (!msg) return;
         if (msg.t === 'pong') this.onPong();
         else if (msg.t === 'scrollback' && this.o.onScrollback) this.o.onScrollback();
+        else if (msg.t === 'session' && typeof msg.name === 'string' && msg.name) {
+          this.name = msg.name;
+          if (this.o.onSession) this.o.onSession(msg.name);
+        }
       } else {
         this.o.onData(new Uint8Array(ev.data));
       }
@@ -232,15 +239,23 @@ export class Connection {
     const run = ++this.run;
     this.o.onStatus(this.failed ? 'failed' : 'retrying');
     const name = this.name;
+    const id = this.id;
     try {
       await this.o.api.me();
       if (run !== this.run) return;
       const list = await this.o.api.sessions();
       if (run !== this.run) return;
-      if (!list.some((s) => s.name === name)) {
+      const found = (id ? list.find((s) => s.id === id) : null)
+        || list.find((s) => s.name === name);
+      if (!found) {
         this.detach();
         this.o.onGone('session 已結束');
         return;
+      }
+      this.id = found.id || null;
+      if (found.name !== this.name) {
+        this.name = found.name;
+        if (this.o.onSession) this.o.onSession(found.name);
       }
     } catch (e) {
       if (run !== this.run) return;

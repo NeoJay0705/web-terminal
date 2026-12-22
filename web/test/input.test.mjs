@@ -4,6 +4,7 @@ import {
   KEY_ORDER, keySequence, submitCompose, isShiftEnter, shiftEnterHandler, lineEdgeHandler,
   ScrollAccumulator, TouchScroller, feedWheel,
   WHEEL_MAX_N, WHEEL_INTERVAL_MS, TAP_THRESHOLD_PX,
+  dropIndex, moveItem, FONT_MIN, FONT_MAX, defaultFontSize, parseFontSize, resolveFontSize, clampFontSize,
 } from '../static/input.mjs';
 import { backoffDelay } from '../static/connection.mjs';
 
@@ -530,4 +531,105 @@ test('touch: direction reversal in one gesture clears the remainder', () => {
 
 test('backoff 1,2,4,8 s then capped at 15 s', () => {
   assert.deepEqual([0, 1, 2, 3, 4, 5, 20].map(backoffDelay), [1000, 2000, 4000, 8000, 15000, 15000, 15000]);
+});
+
+// ---- session list drag reorder (R5.1) ---------------------------------------
+
+test('dropIndex: above first, below last, upper/middle/lower of a row, one row, empty', () => {
+  const rects = [
+    { top: 100, bottom: 150 }, // mid 125
+    { top: 150, bottom: 200 }, // mid 175
+    { top: 200, bottom: 250 }, // mid 225
+  ];
+  assert.equal(dropIndex(rects, 0), 0); // above first
+  assert.equal(dropIndex(rects, 99), 0);
+  assert.equal(dropIndex(rects, 124), 0); // upper half of row 0
+  assert.equal(dropIndex(rects, 125), 1); // exact middle of row 0 -> after row 0
+  assert.equal(dropIndex(rects, 149), 1);
+  assert.equal(dropIndex(rects, 174), 1); // upper half of row 1
+  assert.equal(dropIndex(rects, 175), 2); // exact middle of row 1 -> after row 1
+  assert.equal(dropIndex(rects, 224), 2); // upper half of row 2
+  assert.equal(dropIndex(rects, 225), 3); // exact middle of row 2 -> below last
+  assert.equal(dropIndex(rects, 500), 3); // below last
+
+  // One row
+  const one = [{ top: 40, bottom: 100 }]; // mid 70
+  assert.equal(dropIndex(one, 10), 0);
+  assert.equal(dropIndex(one, 69), 0);
+  assert.equal(dropIndex(one, 70), 1);
+  assert.equal(dropIndex(one, 150), 1);
+
+  // Empty list & top+height fallback
+  assert.equal(dropIndex([], 50), 0);
+  assert.equal(dropIndex([{ top: 10, height: 40 }], 29), 0);
+  assert.equal(dropIndex([{ top: 10, height: 40 }], 30), 1);
+});
+
+test('moveItem: moves items across insertion slots without mutating input', () => {
+  const orig = ['a', 'b', 'c', 'd'];
+
+  // Move down
+  assert.deepEqual(moveItem(orig, 0, 2), ['b', 'a', 'c', 'd']);
+  assert.deepEqual(moveItem(orig, 0, 4), ['b', 'c', 'd', 'a']);
+  assert.deepEqual(moveItem(orig, 1, 4), ['a', 'c', 'd', 'b']);
+
+  // Move up
+  assert.deepEqual(moveItem(orig, 3, 0), ['d', 'a', 'b', 'c']);
+  assert.deepEqual(moveItem(orig, 3, 2), ['a', 'b', 'd', 'c']);
+  assert.deepEqual(moveItem(orig, 2, 1), ['a', 'c', 'b', 'd']);
+
+  // No-op slots (immediately before or after the item itself)
+  assert.deepEqual(moveItem(orig, 1, 1), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(moveItem(orig, 1, 2), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(moveItem(orig, 0, 0), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(moveItem(orig, 0, 1), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(moveItem(orig, 3, 3), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(moveItem(orig, 3, 4), ['a', 'b', 'c', 'd']);
+
+  // Out-of-range / non-integer / single-item
+  assert.deepEqual(moveItem(orig, -1, 2), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(moveItem(orig, 4, 0), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(moveItem(orig, 0, 99), ['b', 'c', 'd', 'a']);
+  assert.deepEqual(moveItem(['only'], 0, 0), ['only']);
+  assert.deepEqual(moveItem(['only'], 0, 1), ['only']);
+
+  // Input array was never mutated
+  assert.deepEqual(orig, ['a', 'b', 'c', 'd']);
+});
+
+// ---- font size rules (R7) ---------------------------------------------------
+
+test('font size: defaults, stored values, invalid stored values, and 9..20 limits', () => {
+  assert.equal(FONT_MIN, 9);
+  assert.equal(FONT_MAX, 20);
+
+  // Defaults
+  assert.equal(defaultFontSize(true), 12);
+  assert.equal(defaultFontSize(false), 13);
+  assert.equal(resolveFontSize(null, true), 12);
+  assert.equal(resolveFontSize(null, false), 13);
+
+  // Valid stored wins over media query
+  assert.equal(resolveFontSize('9', true), 9);
+  assert.equal(resolveFontSize('9', false), 9);
+  assert.equal(resolveFontSize('12', false), 12);
+  assert.equal(resolveFontSize('13', true), 13);
+  assert.equal(resolveFontSize('16', true), 16);
+  assert.equal(resolveFontSize('20', true), 20);
+  assert.equal(resolveFontSize('20', false), 20);
+
+  // Invalid stored falls back to default
+  for (const bad of [null, undefined, '', ' ', 'abc', '8', '21', '0', '-12', '12.5', '12px', ' 12 ', NaN, Infinity]) {
+    assert.equal(parseFontSize(bad), null, `expected null for ${JSON.stringify(bad)}`);
+    assert.equal(resolveFontSize(bad, true), 12, `short default for ${JSON.stringify(bad)}`);
+    assert.equal(resolveFontSize(bad, false), 13, `tall default for ${JSON.stringify(bad)}`);
+  }
+
+  // Limits
+  assert.equal(clampFontSize(8), 9);
+  assert.equal(clampFontSize(9), 9);
+  assert.equal(clampFontSize(15), 15);
+  assert.equal(clampFontSize(20), 20);
+  assert.equal(clampFontSize(21), 20);
+  assert.equal(clampFontSize(100), 20);
 });

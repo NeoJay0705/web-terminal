@@ -234,3 +234,58 @@ export class TouchScroller {
     return m;
   }
 }
+
+// ---- session list drag reorder (R5.1) ---------------------------------------
+
+// Insertion slot (0..rects.length) for pointer y against row rects [{top, bottom}].
+export function dropIndex(rects, y) {
+  if (!Array.isArray(rects) || rects.length === 0) return 0;
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i];
+    const bottom = r.bottom !== undefined ? r.bottom : r.top + (r.height || 0);
+    if (y < (r.top + bottom) / 2) return i;
+  }
+  return rects.length;
+}
+
+// Move list[from] to insertion slot `to` (0..list.length, matching dropIndex).
+// Returns a new array; leaves order unchanged when out of range or a no-op.
+export function moveItem(list, from, to) {
+  const out = list.slice();
+  if (!Number.isInteger(from) || !Number.isInteger(to)) return out;
+  if (from < 0 || from >= out.length) return out;
+  const slot = Math.max(0, Math.min(out.length, to));
+  if (slot === from || slot === from + 1) return out;
+  const [item] = out.splice(from, 1);
+  const dest = slot > from ? slot - 1 : slot;
+  out.splice(dest, 0, item);
+  return out;
+}
+
+// ---- terminal font size (R7) ------------------------------------------------
+
+export const FONT_MIN = 9;
+export const FONT_MAX = 20;
+
+export function defaultFontSize(isShortDesktop) {
+  return isShortDesktop ? 12 : 13;
+}
+
+export function clampFontSize(n) {
+  return Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(n)));
+}
+
+// Parse stored wt.fontSize: strictly an integer in [FONT_MIN, FONT_MAX], else null.
+export function parseFontSize(raw) {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= FONT_MIN && raw <= FONT_MAX ? raw : null;
+  }
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= FONT_MIN && n <= FONT_MAX ? n : null;
+}
+
+export function resolveFontSize(storedRaw, isShortDesktop) {
+  const saved = parseFontSize(storedRaw);
+  return saved !== null ? saved : defaultFontSize(isShortDesktop);
+}

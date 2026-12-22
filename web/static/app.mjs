@@ -4,7 +4,8 @@ import { Unicode11Addon } from './vendor/addon-unicode11.mjs';
 import { api, isAuthError, postAudio } from './api.mjs';
 import { Connection, backoffDelay } from './connection.mjs';
 import {
-  ScrollAccumulator, TouchScroller, feedWheel, keySequence, lineEdgeHandler, shiftEnterHandler, submitCompose,
+  FONT_MAX, FONT_MIN, ScrollAccumulator, TouchScroller, clampFontSize, dropIndex, feedWheel,
+  keySequence, lineEdgeHandler, moveItem, resolveFontSize, shiftEnterHandler, submitCompose,
 } from './input.mjs';
 import { Copier, parseOsc52 } from './clipboard.mjs';
 import { ScrollView, viewKey } from './scrollview.mjs';
@@ -16,13 +17,20 @@ import {
 const $ = (id) => document.getElementById(id);
 const NAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const LAST_KEY = 'wt.lastSession';
+const LAST_ID_KEY = 'wt.lastSessionId';
+const FONT_KEY = 'wt.fontSize';
 const MSG_UNREACHABLE = '無法連線（網路中斷或安全檢查未通過）';
+const MSG_OLD_SERVER = '服務版本較舊，請重新整理網頁';
+const DRAG_EDGE_PX = 40;
+const DRAG_SCROLL_STEP = 8;
 
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
 const lsDel = (k) => { try { localStorage.removeItem(k); } catch { /* ignore */ } };
 
 let currentTheme = loadTheme();
+const shortDesktopMQ = matchMedia('(pointer: fine) and (max-height: 640px)');
+let currentFontSize = resolveFontSize(lsGet(FONT_KEY), shortDesktopMQ.matches);
 
 const state = {
   sessions: [],
@@ -31,9 +39,14 @@ const state = {
   term: null,
   fit: null,
   closing: null,
+  renaming: null,
   bootAttempt: 0,
   bootTimer: null,
 };
+
+let dragState = null;
+let pendingRender = false;
+let orderSaveSeq = 0;
 
 let viewMouseDown = false;
 let swallowEscUp = false;
@@ -57,6 +70,7 @@ function showView(id) {
   $('app').classList.toggle('hidden', id !== 'app');
   closeDrawer();
   closeModal('newModal');
+  closeModal('renameModal');
   closeModal('closeModal');
   if (id === 'app') scheduleFit();
 }
@@ -71,6 +85,8 @@ function showLogin(msg) {
   touchScroller.cancel(false);
   state.current = null;
   state.currentId = null;
+  state.closing = null;
+  state.renaming = null;
   viewMouseDown = false;
   swallowEscUp = false;
   if (state.term) state.term.reset();
@@ -127,6 +143,29 @@ function toggleTheme() {
   updateThemeBtn();
 }
 
+/* --------------------------------------------------------------- font size */
+
+function updateFontControl() {
+  $('fontVal').textContent = String(currentFontSize);
+  $('fontDec').disabled = currentFontSize <= FONT_MIN;
+  $('fontInc').disabled = currentFontSize >= FONT_MAX;
+}
+
+function applyFontSize(size, persist) {
+  const next = clampFontSize(size);
+  if (persist) lsSet(FONT_KEY, String(next));
+  const changed = next !== currentFontSize;
+  currentFontSize = next;
+  updateFontControl();
+  if (state.term && state.term.options.fontSize !== next) {
+    state.term.options.fontSize = next;
+    syncCopyTextFont();
+    scheduleFit();
+  } else if (changed) {
+    syncCopyTextFont();
+  }
+}
+
 /* --------------------------------------------------------------- terminal */
 
 function ensureTerm() {
@@ -135,7 +174,7 @@ function ensureTerm() {
     allowProposedApi: true,
     cursorBlink: true,
     scrollback: 0, // history is tmux's; the 「歷史」 view reads it from the server
-    fontSize: 13,
+    fontSize: currentFontSize,
     fontFamily: 'ui-monospace, "SF Mono", Menlo, "Noto Sans Mono CJK TC", monospace',
     theme: termTheme(currentTheme),
   });
@@ -214,7 +253,7 @@ function cellHeight() {
     const h = scr.getBoundingClientRect().height / term.rows;
     if (Number.isFinite(h) && h > 0) return h;
   }
-  return (term.options.fontSize || 13) * (term.options.lineHeight || 1);
+  return (term.options.fontSize || currentFontSize) * (term.options.lineHeight || 1);
 }
 
 const isFinePointer = () => matchMedia('(pointer: fine)').matches;
@@ -225,7 +264,7 @@ function syncCopyTextFont() {
   const term = state.term;
   if (!term) return;
   const pre = $('copyText');
-  pre.style.fontSize = `${term.options.fontSize || 13}px`;
+  pre.style.fontSize = `${term.options.fontSize || currentFontSize}px`;
   pre.style.lineHeight = `${cellHeight()}px`;
 }
 
@@ -367,6 +406,20 @@ function onStatus(s) {
   scheduleFit();
 }
 
+function onCurrentRenamed(newName) {
+  if (!newName || state.current === null) return;
+  const oldName = state.current;
+  state.current = newName;
+  lsSet(LAST_KEY, newName);
+  setHeaderSession(newName);
+  const item = (state.currentId ? state.sessions.find((s) => s.id === state.currentId) : null)
+    || state.sessions.find((s) => s.name === oldName);
+  if (item) {
+    item.name = newName;
+    renderSessions();
+  }
+}
+
 const conn = new Connection({
   api,
   getSize: () => (state.term ? { cols: state.term.cols, rows: state.term.rows } : { cols: 80, rows: 24 }),
@@ -376,13 +429,18 @@ const conn = new Connection({
   onAuthLost: () => showLogin(),
   onGone: (msg) => showListOrEmpty(msg),
   onScrollback: () => { if (state.current !== null) scrollView.openFromWheel(); },
+  onSession: (name) => onCurrentRenamed(name),
 });
 
 function attach(name, id) {
-  const sess = state.sessions.find((s) => s.name === name);
+  const sess = (id ? state.sessions.find((s) => s.id === id) : null)
+    || state.sessions.find((s) => s.name === name);
+  const resolvedId = id ?? (sess && sess.id ? sess.id : null);
   state.current = name;
-  state.currentId = id ?? (sess && sess.id ? sess.id : null);
+  state.currentId = resolvedId;
   lsSet(LAST_KEY, name);
+  if (resolvedId) lsSet(LAST_ID_KEY, resolvedId);
+  else lsDel(LAST_ID_KEY);
   setNotice('');
   setHeaderSession(name);
   updateEmpty();
@@ -395,7 +453,7 @@ function attach(name, id) {
   ensureTerm();
   state.term.reset();
   doFit();
-  conn.attach(name);
+  conn.attach(name, resolvedId);
   focusTermIfDesktop();
 }
 
@@ -403,8 +461,11 @@ function detachCurrent() {
   conn.detach();
   $('banner').classList.add('hidden');
   if (state.current !== null && lsGet(LAST_KEY) === state.current) lsDel(LAST_KEY);
+  if (state.currentId !== null && lsGet(LAST_ID_KEY) === state.currentId) lsDel(LAST_ID_KEY);
   state.current = null;
   state.currentId = null;
+  state.closing = null;
+  state.renaming = null;
   viewMouseDown = false;
   swallowEscUp = false;
   wheelAcc.reset();
@@ -460,8 +521,9 @@ async function boot() {
   const wanted = pendingSession;
   pendingSession = null;
   if (wanted !== null) {
-    if (list.some((s) => s.name === wanted)) {
-      attach(wanted);
+    const found = list.find((s) => s.name === wanted);
+    if (found) {
+      attach(found.name, found.id || null);
     } else {
       state.current = null;
       state.currentId = null;
@@ -472,9 +534,12 @@ async function boot() {
     }
     return;
   }
+  const lastId = lsGet(LAST_ID_KEY);
   const last = lsGet(LAST_KEY);
-  if (last !== null && list.some((s) => s.name === last)) {
-    attach(last);
+  const found = (lastId ? list.find((s) => s.id === lastId) : null)
+    || (last !== null ? list.find((s) => s.name === last) : null);
+  if (found) {
+    attach(found.name, found.id || null);
   } else {
     state.current = null;
     state.currentId = null;
@@ -487,6 +552,11 @@ async function boot() {
 /* ----------------------------------------------------------------- drawer */
 
 function renderSessions() {
+  if (dragState) {
+    pendingRender = true;
+    return;
+  }
+  pendingRender = false;
   const box = $('sessList');
   box.replaceChildren();
   if (!state.sessions.length) {
@@ -497,8 +567,16 @@ function renderSessions() {
     return;
   }
   for (const s of state.sessions) {
+    const isCur = state.currentId && s.id ? s.id === state.currentId : s.name === state.current;
     const row = document.createElement('div');
-    row.className = 'sess' + (s.name === state.current ? ' cur' : '');
+    row.className = 'sess' + (isCur ? ' cur' : '');
+    const handle = document.createElement('span');
+    handle.className = 'handle';
+    handle.title = '拖曳排序';
+    handle.setAttribute('aria-label', '拖曳排序');
+    handle.textContent = '≡';
+    handle.addEventListener('click', (e) => e.stopPropagation());
+    handle.addEventListener('pointerdown', (e) => startDrag(e, row, handle));
     const meta = document.createElement('div');
     meta.className = 'meta';
     const n = document.createElement('div');
@@ -506,24 +584,180 @@ function renderSessions() {
     const info = document.createElement('div');
     info.textContent = `${s.windows} 視窗` + (s.others > 0 ? ` · 另有 ${s.others} 個裝置連線中` : '');
     meta.append(n, info);
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.className = 'rename';
+    rename.title = '改名 session';
+    rename.textContent = '改名';
+    rename.addEventListener('click', (e) => { e.stopPropagation(); openRename(s); });
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'close';
     close.title = '關閉 session';
     close.textContent = '關閉';
-    close.addEventListener('click', (e) => { e.stopPropagation(); askClose(s.name); });
+    close.addEventListener('click', (e) => { e.stopPropagation(); askClose(s); });
     row.addEventListener('click', () => {
-      if (s.name === state.current) closeDrawer();
+      if (isCur) closeDrawer();
       else attach(s.name, s.id || null);
     });
-    row.append(meta, close);
+    row.append(handle, meta, rename, close);
     box.appendChild(row);
   }
 }
 
+function updateDragPosition(clientY) {
+  if (!dragState) return;
+  dragState.lastY = clientY;
+  const rects = dragState.rows.map((el) => el.getBoundingClientRect());
+  const idx = dropIndex(rects, clientY);
+  dragState.to = idx;
+  const { rows, dropLine } = dragState;
+  if (!rows.length) return;
+  let top;
+  if (idx <= 0) top = rows[0].offsetTop;
+  else if (idx >= rows.length) top = rows[rows.length - 1].offsetTop + rows[rows.length - 1].offsetHeight - 2;
+  else top = rows[idx].offsetTop - 1;
+  dropLine.style.top = `${top}px`;
+}
+
+function tickDragScroll() {
+  if (!dragState) return;
+  const box = $('sessList');
+  const r = box.getBoundingClientRect();
+  const y = dragState.lastY;
+  let delta = 0;
+  if (y < r.top + DRAG_EDGE_PX) {
+    const ratio = Math.min(1, (r.top + DRAG_EDGE_PX - y) / DRAG_EDGE_PX);
+    delta = -Math.ceil(DRAG_SCROLL_STEP * Math.max(0.25, ratio));
+  } else if (y > r.bottom - DRAG_EDGE_PX) {
+    const ratio = Math.min(1, (y - (r.bottom - DRAG_EDGE_PX)) / DRAG_EDGE_PX);
+    delta = Math.ceil(DRAG_SCROLL_STEP * Math.max(0.25, ratio));
+  }
+  if (delta !== 0) {
+    const before = box.scrollTop;
+    box.scrollTop += delta;
+    if (box.scrollTop !== before) updateDragPosition(dragState.lastY);
+  }
+  dragState.rafId = requestAnimationFrame(tickDragScroll);
+}
+
+function cleanupDrag() {
+  const d = dragState;
+  if (!d) return null;
+  dragState = null;
+  if (d.rafId) cancelAnimationFrame(d.rafId);
+  d.row.classList.remove('dragging');
+  d.dropLine.remove();
+  d.handle.removeEventListener('pointermove', d.onMove);
+  d.handle.removeEventListener('pointerup', d.onUp);
+  d.handle.removeEventListener('pointercancel', d.onCancel);
+  d.handle.removeEventListener('lostpointercapture', d.onCancel);
+  try {
+    if (d.handle.hasPointerCapture(d.pointerId)) d.handle.releasePointerCapture(d.pointerId);
+  } catch { /* ignore */ }
+  return d;
+}
+
+function cancelDrag() {
+  const d = cleanupDrag();
+  if (d && pendingRender) renderSessions();
+}
+
+async function finishDrag() {
+  const d = cleanupDrag();
+  if (!d) return;
+  const next = moveItem(d.items, d.from, d.to);
+  const changed = next.some((s, i) => s !== d.items[i]);
+  if (!changed) {
+    if (pendingRender) renderSessions();
+    return;
+  }
+  const prev = state.sessions;
+  state.sessions = next;
+  renderSessions();
+  if (!next.every((s) => s.id)) {
+    state.sessions = prev;
+    renderSessions();
+    setNotice(MSG_OLD_SERVER);
+    return;
+  }
+  const ids = next.map((s) => s.id);
+  const seq = ++orderSaveSeq;
+  try {
+    await api.saveSessionOrder(ids);
+  } catch (e) {
+    if (isAuthError(e)) return showLogin();
+    if (seq === orderSaveSeq) {
+      const byId = new Map(state.sessions.map((s) => [s.id, s]));
+      state.sessions = prev.map((s) => byId.get(s.id) || s);
+      renderSessions();
+    }
+    setNotice('順序沒有儲存，請再試一次');
+  }
+}
+
+function startDrag(e, row, handle) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (dragState) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!state.sessions.every((x) => x.id)) {
+    setNotice(MSG_OLD_SERVER);
+    return;
+  }
+  const box = $('sessList');
+  const rows = [...box.querySelectorAll('.sess')];
+  const from = rows.indexOf(row);
+  if (from < 0) return;
+  const dropLine = document.createElement('div');
+  dropLine.className = 'drop-line';
+  box.appendChild(dropLine);
+  row.classList.add('dragging');
+  try { handle.setPointerCapture(e.pointerId); } catch { /* synthetic event */ }
+
+  const onMove = (ev) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    ev.preventDefault();
+    updateDragPosition(ev.clientY);
+  };
+  const onUp = (ev) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    ev.preventDefault();
+    updateDragPosition(ev.clientY);
+    finishDrag();
+  };
+  const onCancel = (ev) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    cancelDrag();
+  };
+
+  dragState = {
+    pointerId: e.pointerId,
+    handle,
+    row,
+    rows,
+    items: state.sessions.slice(),
+    from,
+    to: from,
+    lastY: e.clientY,
+    dropLine,
+    rafId: 0,
+    onMove,
+    onUp,
+    onCancel,
+  };
+  handle.addEventListener('pointermove', onMove);
+  handle.addEventListener('pointerup', onUp);
+  handle.addEventListener('pointercancel', onCancel);
+  handle.addEventListener('lostpointercapture', onCancel);
+  updateDragPosition(e.clientY);
+  dragState.rafId = requestAnimationFrame(tickDragScroll);
+}
+
 async function refreshSessions() {
   try {
-    state.sessions = await api.sessions();
+    const list = await api.sessions();
+    if (!dragState) state.sessions = list;
   } catch (e) {
     if (isAuthError(e)) { showLogin(); return false; }
   }
@@ -531,6 +765,7 @@ async function refreshSessions() {
 }
 
 async function openDrawer() {
+  updateFontControl();
   renderSessions();
   $('drawer').classList.remove('hidden');
   $('scrim').classList.remove('hidden');
@@ -541,6 +776,7 @@ async function openDrawer() {
 }
 
 function closeDrawer() {
+  cancelDrag();
   $('drawer').classList.add('hidden');
   $('scrim').classList.add('hidden');
 }
@@ -548,25 +784,100 @@ function closeDrawer() {
 function openModal(id) { $(id).classList.remove('hidden'); }
 function closeModal(id) { $(id).classList.add('hidden'); }
 
-function askClose(name) {
-  state.closing = name;
-  $('closeTitle').textContent = `關閉 session「${name}」？`;
+function openRename(sess) {
+  if (!sess.id) {
+    setNotice(MSG_OLD_SERVER);
+    return;
+  }
+  state.renaming = { name: sess.name, id: sess.id };
+  $('renameTitle').textContent = `改名 session「${sess.name}」`;
+  $('renameName').value = sess.name;
+  $('renameErr').classList.add('hidden');
+  openModal('renameModal');
+  $('renameName').focus();
+  $('renameName').select();
+}
+
+async function doRename() {
+  const target = state.renaming;
+  if (!target) return;
+  if (!target.id) {
+    closeModal('renameModal');
+    state.renaming = null;
+    setNotice(MSG_OLD_SERVER);
+    return;
+  }
+  const name = $('renameName').value.trim();
+  const err = $('renameErr');
+  const fail = (m) => { err.textContent = m; err.classList.remove('hidden'); };
+  if (!NAME_RE.test(name)) return fail('名稱只能用英數、底線、連字號，最長 32 字');
+  $('renameOk').disabled = true;
+  try {
+    const r = await api.renameSession(target.name, target.id, name);
+    const newName = (r && r.name) || name;
+    closeModal('renameModal');
+    state.renaming = null;
+    const item = state.sessions.find((s) => s.id === target.id)
+      || state.sessions.find((s) => s.name === target.name);
+    if (item) item.name = newName;
+    const isCurrent = state.currentId === target.id || state.current === target.name;
+    if (isCurrent) {
+      conn.name = newName;
+      onCurrentRenamed(newName);
+    } else {
+      renderSessions();
+    }
+  } catch (e) {
+    if (isAuthError(e)) return showLogin();
+    if (e && e.status === 400) {
+      fail('名稱只能用英數、底線、連字號，最長 32 字');
+    } else if (e && e.status === 409) {
+      fail('已經有同名的 session');
+    } else if (e && e.status === 404) {
+      closeModal('renameModal');
+      state.renaming = null;
+      setNotice('這個 session 已經不存在');
+      if (await refreshSessions()) {
+        renderSessions();
+        updateEmpty();
+      }
+    } else {
+      fail(e && e.status ? `改名失敗（${e.status}）` : MSG_UNREACHABLE);
+    }
+  } finally {
+    $('renameOk').disabled = false;
+  }
+}
+
+function askClose(sess) {
+  state.closing = { name: sess.name, id: sess.id || null };
+  $('closeTitle').textContent = `關閉 session「${sess.name}」？`;
   openModal('closeModal');
 }
 
 async function doClose() {
-  const name = state.closing;
+  const target = state.closing;
   closeModal('closeModal');
-  if (name === null) return;
+  if (!target) return;
   state.closing = null;
   try {
-    await api.deleteSession(name);
+    await api.deleteSession(target.name, target.id);
   } catch (e) {
     if (isAuthError(e)) return showLogin();
+    if (e && e.status === 409) {
+      if (await refreshSessions()) {
+        renderSessions();
+        updateEmpty();
+      }
+      setNotice('清單已經變動，沒有關閉任何 session，請再確認一次');
+      return;
+    }
     setNotice('關閉失敗，請稍後再試');
     return;
   }
-  const wasCurrent = name === state.current;
+  const wasCurrent = target.id && state.currentId
+    ? state.currentId === target.id
+    : target.name === state.current;
   if (wasCurrent) detachCurrent(); // never auto-create a replacement
   if (!(await refreshSessions())) return;
   setHeaderSession(state.current);
@@ -782,8 +1093,20 @@ function setupUi() {
   $('emptyList').addEventListener('click', openDrawer);
   $('newCancel').addEventListener('click', () => closeModal('newModal'));
   $('newForm').addEventListener('submit', (e) => { e.preventDefault(); createSession(); });
-  $('closeCancel').addEventListener('click', () => closeModal('closeModal'));
+  $('renameCancel').addEventListener('click', () => { state.renaming = null; closeModal('renameModal'); });
+  $('renameForm').addEventListener('submit', (e) => { e.preventDefault(); doRename(); });
+  $('closeCancel').addEventListener('click', () => { state.closing = null; closeModal('closeModal'); });
   $('closeOk').addEventListener('click', doClose);
+  updateFontControl();
+  $('fontDec').addEventListener('click', () => applyFontSize(currentFontSize - 1, true));
+  $('fontInc').addEventListener('click', () => applyFontSize(currentFontSize + 1, true));
+  const onShortDesktopChange = () => {
+    const next = resolveFontSize(lsGet(FONT_KEY), shortDesktopMQ.matches);
+    applyFontSize(next, false);
+    scheduleFit();
+  };
+  if (shortDesktopMQ.addEventListener) shortDesktopMQ.addEventListener('change', onShortDesktopChange);
+  else if (shortDesktopMQ.addListener) shortDesktopMQ.addListener(onShortDesktopChange);
   $('logoutBtn').addEventListener('click', async () => {
     voice.reset();
     try { await api.logout(); } catch { /* go to login regardless */ }
@@ -791,8 +1114,9 @@ function setupUi() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    closeModal('newModal');
-    closeModal('closeModal');
+    if (!$('renameModal').classList.contains('hidden')) { state.renaming = null; closeModal('renameModal'); return; }
+    if (!$('newModal').classList.contains('hidden')) { closeModal('newModal'); return; }
+    if (!$('closeModal').classList.contains('hidden')) { state.closing = null; closeModal('closeModal'); return; }
     closeDrawer();
   });
 

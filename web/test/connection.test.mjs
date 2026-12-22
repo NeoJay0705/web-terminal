@@ -321,3 +321,139 @@ test('connection.mjs does not use ws.bufferedAmount', () => {
   const src = fs.readFileSync(path.join(staticDir, 'connection.mjs'), 'utf8');
   assert.equal(src.includes('bufferedAmount'), false);
 });
+
+// ---- session rename message & reconnect by id / name (R5.2) -----------------
+
+test('Connection: session message updates name and notifies page', () => {
+  const { FakeWebSocket, instances } = makeFakeWSClass();
+  const renamed = [];
+  const conn = new Connection({
+    WebSocket: FakeWebSocket,
+    location: { protocol: 'https:', host: 'box.tailnet.ts.net:8443' },
+    api: {
+      me: async () => ({ pq: '' }),
+      sessions: async () => [{ id: '$1-1000', name: 'work', windows: 1, others: 0 }],
+    },
+    getSize: () => ({ cols: 80, rows: 24 }),
+    onData: () => {},
+    onReset: () => {},
+    onStatus: () => {},
+    onAuthLost: () => { throw new Error('unexpected auth lost'); },
+    onGone: () => { throw new Error('unexpected gone'); },
+    onSession: (name) => renamed.push(name),
+  });
+
+  conn.attach('work', '$1-1000');
+  const ws = instances[0];
+  ws.triggerOpen();
+  assert.equal(conn.name, 'work');
+  assert.equal(conn.id, '$1-1000');
+
+  ws.onmessage({ data: JSON.stringify({ t: 'session', name: 'renamed-work' }) });
+  assert.equal(conn.name, 'renamed-work');
+  assert.deepEqual(renamed, ['renamed-work']);
+
+  // Empty or non-string name is ignored.
+  ws.onmessage({ data: JSON.stringify({ t: 'session', name: '' }) });
+  ws.onmessage({ data: JSON.stringify({ t: 'session', name: 123 }) });
+  assert.equal(conn.name, 'renamed-work');
+  assert.deepEqual(renamed, ['renamed-work']);
+
+  conn.detach();
+});
+
+test('Connection: reconnect finds session by id after a rename and notifies page', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const { FakeWebSocket, instances } = makeFakeWSClass();
+  const renamed = [];
+  let sessionList = [{ id: '$3-1700', name: 'alpha', windows: 1, others: 0 }];
+
+  const conn = new Connection({
+    WebSocket: FakeWebSocket,
+    location: { protocol: 'https:', host: 'box.tailnet.ts.net:8443' },
+    api: {
+      me: async () => ({ pq: '' }),
+      sessions: async () => sessionList,
+    },
+    getSize: () => ({ cols: 80, rows: 24 }),
+    onData: () => {},
+    onReset: () => {},
+    onStatus: () => {},
+    onAuthLost: () => { throw new Error('unexpected auth lost'); },
+    onGone: () => { throw new Error('unexpected gone'); },
+    onSession: (name) => renamed.push(name),
+  });
+
+  conn.attach('alpha', '$3-1700');
+  const ws1 = instances[0];
+  assert.ok(ws1.url.includes('session=alpha'));
+  ws1.triggerOpen();
+
+  // Disconnect, then rename in tmux (and even reuse the old name for a different session).
+  ws1.triggerClose(1006);
+  sessionList = [
+    { id: '$9-2000', name: 'alpha', windows: 1, others: 0 },
+    { id: '$3-1700', name: 'beta', windows: 1, others: 0 },
+  ];
+
+  t.mock.timers.tick(backoffDelay(0));
+  await flushMicrotasks();
+
+  assert.equal(instances.length, 2);
+  assert.ok(instances[1].url.includes('session=beta'), `expected session=beta in ${instances[1].url}`);
+  assert.equal(conn.name, 'beta');
+  assert.equal(conn.id, '$3-1700');
+  assert.deepEqual(renamed, ['beta']);
+
+  conn.detach();
+});
+
+test('Connection: reconnect falls back to name when id is absent (old server)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const { FakeWebSocket, instances } = makeFakeWSClass();
+  const renamed = [];
+  const gone = [];
+  let sessionList = [{ name: 'legacy', windows: 1, others: 0 }];
+
+  const conn = new Connection({
+    WebSocket: FakeWebSocket,
+    location: { protocol: 'https:', host: 'box.tailnet.ts.net:8443' },
+    api: {
+      me: async () => ({ pq: '' }),
+      sessions: async () => sessionList,
+    },
+    getSize: () => ({ cols: 80, rows: 24 }),
+    onData: () => {},
+    onReset: () => {},
+    onStatus: () => {},
+    onAuthLost: () => { throw new Error('unexpected auth lost'); },
+    onGone: (m) => gone.push(m),
+    onSession: (name) => renamed.push(name),
+  });
+
+  conn.attach('legacy');
+  const ws1 = instances[0];
+  ws1.triggerOpen();
+  ws1.triggerClose(1006);
+
+  t.mock.timers.tick(backoffDelay(0));
+  await flushMicrotasks();
+
+  assert.equal(instances.length, 2);
+  assert.ok(instances[1].url.includes('session=legacy'));
+  assert.equal(conn.name, 'legacy');
+  assert.equal(conn.id, null);
+  assert.deepEqual(renamed, []);
+  assert.deepEqual(gone, []);
+
+  // If the session disappears completely, onGone is called.
+  instances[1].triggerOpen();
+  instances[1].triggerClose(1006);
+  sessionList = [];
+  t.mock.timers.tick(backoffDelay(0));
+  await flushMicrotasks();
+  assert.equal(instances.length, 2);
+  assert.deepEqual(gone, ['session 已結束']);
+
+  conn.detach();
+});
