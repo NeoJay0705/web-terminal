@@ -262,6 +262,15 @@ function cellHeight() {
 
 const isFinePointer = () => matchMedia('(pointer: fine)').matches;
 const focusTermIfDesktop = () => { if (isFinePointer() && state.term) state.term.focus(); };
+
+// The scrolled view must not take the focus from a field of the page or from a dialog.
+function focusIsTaken() {
+  if (document.querySelector('.modal:not(.hidden)')) return true;
+  const el = document.activeElement;
+  return !!el && el.matches('input, textarea, select') && el !== (state.term && state.term.textarea);
+}
+const focusTermFromView = () => { if (!focusIsTaken() && state.term) state.term.focus(); };
+const focusTermFromViewIfDesktop = () => { if (isFinePointer()) focusTermFromView(); };
 const isAtBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
 
 function syncCopyTextFont() {
@@ -306,7 +315,7 @@ const scrollView = new ScrollView({
     const pre = $('copyText');
     pre.textContent = '讀取中…';
     $('copyView').classList.remove('hidden');
-    focusTermIfDesktop();
+    focusTermFromViewIfDesktop();
   },
   show: (text) => {
     syncCopyTextFont();
@@ -326,7 +335,7 @@ const scrollView = new ScrollView({
     if (!isAtBottom(pre)) scrollView.scrolled(false);
   },
   sendWheel: (dir, n) => conn.sendWheel(dir, n),
-  focusTerm: focusTermIfDesktop,
+  focusTerm: focusTermFromViewIfDesktop,
   onLoading: (loading) => {
     $('historyBtn').disabled = loading;
   },
@@ -1097,6 +1106,10 @@ function setupUi() {
   applyTheme(currentTheme, { doc: document }); // normally already done by theme-init.js
   updateThemeBtn();
   $('historyBtn').addEventListener('click', openHistory);
+  // Pressing a button of the view must not take the focus from a field either.
+  for (const id of ['historyBtn', 'copyDoneBtn']) {
+    $(id).addEventListener('mousedown', (e) => { if (focusIsTaken()) e.preventDefault(); });
+  }
   $('copyDoneBtn').addEventListener('click', () => scrollView.back());
   $('copyText').addEventListener('scroll', () => scrollView.scrolled(isAtBottom($('copyText'))), { passive: true });
   $('newBtn').addEventListener('click', openNew);
@@ -1196,6 +1209,17 @@ function setupClipboard() {
     selSource = null;
     viewMouseDown = false;
   });
+  // A finger tap in the view focuses the terminal (keyboard, dictation); the view stays open.
+  // A scroll or a long press fires no click; a tap on a selection only clears it.
+  let tapInView = false;
+  $('copyView').addEventListener('pointerdown', (e) => {
+    tapInView = e.pointerType === 'touch' && !hasViewSelection() && !e.target.closest('button');
+  });
+  $('copyView').addEventListener('click', () => {
+    const tapped = tapInView;
+    tapInView = false;
+    if (tapped && !hasViewSelection() && state.term) state.term.focus(); // may leave the compose box
+  });
   document.addEventListener('pointerup', (e) => {
     if (e.pointerType === 'mouse') viewMouseDown = false;
     if (!selSource) return;
@@ -1209,8 +1233,8 @@ function setupClipboard() {
       } else {
         const text = hasViewSelection() ? window.getSelection().toString() : '';
         if (text) copier.fromUser(text, 'select');
-        // Always return focus to the terminal after a mouse release in the view so IME typing is not lost (P21).
-        if (state.term) state.term.focus();
+        // Return the focus to the terminal after a mouse release in the view so IME typing is not lost (P21).
+        focusTermFromView();
       }
     }, 0);
   });

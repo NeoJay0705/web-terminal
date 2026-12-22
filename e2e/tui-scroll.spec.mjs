@@ -941,3 +941,240 @@ test('11. R2: Enter, Backspace, Tab, Ctrl+C, Ctrl+A and Shift+Enter close view a
   await context.close();
   killSessionSafe(sess);
 });
+
+// Which element has the focus: 'terminal' for xterm's hidden textarea, else id or tag.
+const focused = (page) => page.evaluate(() => {
+  const el = document.activeElement;
+  return el.matches('#term .xterm-helper-textarea') ? 'terminal' : (el.id || el.tagName.toLowerCase());
+});
+
+const selectedText = (page) => page.evaluate(() => String(window.getSelection()));
+
+const scrollTopOfView = (page) => page.evaluate(() => document.getElementById('copyText').scrollTop);
+
+async function swipeDown(cdp, x, fromY, toY) {
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: fromY, id: 1 }] });
+  for (let i = 1; i <= 8; i++) {
+    const y = Math.round(fromY + ((toY - fromY) * i) / 8);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y, id: 1 }] });
+    await sleep(25);
+  }
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+}
+
+// Resolves once the view no longer moves.
+async function viewStill(page) {
+  let last = -1;
+  await expect.poll(async () => {
+    const top = await scrollTopOfView(page);
+    const still = top === last;
+    last = top;
+    return still;
+  }, { intervals: [150] }).toBe(true);
+}
+
+const PHONE = { viewport: { width: 412, height: 800 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2.625 };
+
+test('12. M1 mouse: the scrolled view never takes the focus from the compose box or a dialog', async () => {
+  const sess = trackSession('t4-draft-mouse');
+  const logFile = startScrollableRecorderSession(sess, tmpDir, 300);
+
+  const context = await fullBrowser.newContext({ viewport: { width: 1280, height: 800 } });
+  await context.addInitScript(CSP_HOOK);
+  const page = await context.newPage();
+  const bad = watch(page);
+  const view = page.locator('#copyView');
+  const cin = page.locator('#cin');
+  const done = page.locator('#copyDoneBtn');
+
+  await loginAndAttach(page, sess);
+  await expect.poll(async () => (await rowsOf(page)).some((r) => r.includes('LINE-300'))).toBe(true);
+  const { x, y } = await termCenter(page);
+
+  await cin.click();
+  await page.keyboard.type('please delete ');
+  await page.mouse.move(x, y);
+  await page.mouse.wheel(0, -120);
+  await expect(view).toBeVisible();
+  await expect(page.locator('#copyText')).toContainText('LINE-001');
+  await page.keyboard.type('nothing');
+  await page.keyboard.press('Enter');
+  await expect(cin).toHaveValue('please delete nothing\n');
+  expect(await focused(page)).toBe('cin');
+
+  await done.click();
+  await expect(view).toBeHidden();
+  expect(await focused(page), 'after 回到最新').toBe('cin');
+
+  // Automatic close by scrolling back to the bottom.
+  await sleep(350); // quiet period after a close
+  await page.mouse.move(x, y); // the click left the pointer on the bar
+  await page.mouse.wheel(0, -120);
+  await expect(view).toBeVisible();
+  await page.mouse.wheel(0, 100_000);
+  await expect(view).toBeHidden();
+  expect(await focused(page), 'after automatic close').toBe('cin');
+
+  // Opening by the 歷史 button (loading state included).
+  await page.locator('#historyBtn').click();
+  await expect(page.locator('#copyText')).toContainText('LINE-001');
+  expect(await focused(page), 'after 歷史').toBe('cin');
+  await done.click();
+  await expect(cin).toHaveValue('please delete nothing\n');
+
+  // Unchanged elsewhere: the terminal gets the focus on open, after a selection and on close.
+  await page.locator('#term').click();
+  await page.locator('#historyBtn').click();
+  await expect(page.locator('#copyText')).toContainText('LINE-001');
+  await expect.poll(() => focused(page)).toBe('terminal');
+  const box = await page.locator('#copyText').boundingBox();
+  await page.mouse.move(box.x + 10, box.y + 12);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 220, box.y + 42, { steps: 5 });
+  await page.mouse.up();
+  await expect.poll(() => focused(page)).toBe('terminal');
+  await done.click();
+  await expect(view).toBeHidden();
+  await expect.poll(() => focused(page)).toBe('terminal');
+
+  // A dialog is open when the history arrives.
+  let release = null;
+  await page.route('**/api/sessions/*/history*', async (route) => {
+    await new Promise((resolve) => { release = resolve; });
+    await route.continue();
+  });
+  await page.locator('#historyBtn').click();
+  await expect.poll(() => Boolean(release)).toBe(true);
+  await page.locator('#menuBtn').click();
+  await page.locator('#sessList .sess', { hasText: sess }).getByRole('button', { name: '關閉' }).click();
+  await expect(page.locator('#closeModal')).toBeVisible();
+  const before = await focused(page);
+  release();
+  await expect(page.locator('#copyText')).toContainText('LINE-001');
+  expect(await focused(page), 'dialog open').toBe(before);
+  await page.locator('#closeCancel').click();
+  await page.unroute('**/api/sessions/*/history*');
+
+  expect(readFileSync(logFile).length, 'the program received nothing').toBe(0);
+  expect(bad).toEqual([]);
+  await context.close();
+  killSessionSafe(sess);
+});
+
+test('13. M1 touch: a finger scroll, 歷史 and 回到最新 leave the focus and the draft in the compose box', async () => {
+  const sess = trackSession('t4-draft-touch');
+  const logFile = startScrollableRecorderSession(sess, tmpDir, 300);
+
+  const context = await fullBrowser.newContext(PHONE);
+  await context.addInitScript(CSP_HOOK);
+  const page = await context.newPage();
+  const bad = watch(page);
+  const cdp = await context.newCDPSession(page);
+  const view = page.locator('#copyView');
+  const cin = page.locator('#cin');
+
+  await loginAndAttach(page, sess);
+  await expect.poll(async () => (await rowsOf(page)).some((r) => r.includes('LINE-300'))).toBe(true);
+  const { box, x } = await termCenter(page);
+  const top = Math.round(box.y + 40);
+  const bottom = Math.round(box.y + box.height - 30);
+
+  await cin.tap();
+  await page.keyboard.type('please delete ');
+  await swipeDown(cdp, x, top, bottom);
+  await expect(view).toBeVisible();
+  await expect(page.locator('#copyText')).toContainText('LINE-001');
+  const opened = await scrollTopOfView(page);
+  await swipeDown(cdp, x, top + 60, bottom); // a second gesture, inside the view
+  await expect.poll(() => scrollTopOfView(page)).toBeLessThan(opened);
+  await page.keyboard.type('nothing');
+  await page.keyboard.press('Enter');
+  await expect(cin).toHaveValue('please delete nothing\n');
+  expect(await focused(page)).toBe('cin');
+
+  await page.locator('#copyDoneBtn').tap();
+  await expect(view).toBeHidden();
+  expect(await focused(page), 'after 回到最新').toBe('cin');
+
+  await page.locator('#historyBtn').tap();
+  await expect(page.locator('#copyText')).toContainText('LINE-001');
+  expect(await focused(page), 'after 歷史').toBe('cin');
+  await page.locator('#copyDoneBtn').tap();
+  await expect(cin).toHaveValue('please delete nothing\n');
+
+  expect(readFileSync(logFile).length, 'the program received nothing').toBe(0);
+  expect(bad).toEqual([]);
+  await context.close();
+  killSessionSafe(sess);
+});
+
+test('14. m4 touch: a tap in the view focuses the terminal and keeps the view; selection and scroll do not', async () => {
+  const sess = trackSession('t4-tap');
+  const logFile = startScrollableRecorderSession(sess, tmpDir, 300);
+
+  const context = await fullBrowser.newContext(PHONE);
+  await context.addInitScript(CSP_HOOK);
+  const page = await context.newPage();
+  const bad = watch(page);
+  const cdp = await context.newCDPSession(page);
+  const view = page.locator('#copyView');
+
+  await loginAndAttach(page, sess);
+  await expect.poll(async () => (await rowsOf(page)).some((r) => r.includes('LINE-300'))).toBe(true);
+
+  await page.locator('#historyBtn').tap();
+  await expect(page.locator('#copyText')).toContainText('LINE-001');
+  const box = await page.locator('#copyText').boundingBox();
+  const x = Math.round(box.x + 30);
+  const y = Math.round(box.y + box.height / 2);
+
+  await page.touchscreen.tap(x, y);
+  await expect.poll(() => focused(page)).toBe('terminal');
+  await expect(view).toBeVisible();
+  await cdp.send('Input.insertText', { text: '中文聽寫完整送達' });
+  await expect(view).toBeHidden();
+  const want = Buffer.from('中文聽寫完整送達', 'utf8');
+  await waitFileLength(logFile, want.length);
+  expect(readFileSync(logFile).equals(want)).toBe(true);
+
+  await page.evaluate(() => document.activeElement.blur());
+  await page.locator('#historyBtn').tap();
+  await expect(page.locator('#copyText')).toContainText('LINE-001');
+
+  // A finger scroll is not a tap: the compose box keeps the focus.
+  await page.locator('#cin').tap();
+  const before = await scrollTopOfView(page);
+  await swipeDown(cdp, x, Math.round(box.y + 40), Math.round(box.y + box.height - 30));
+  await expect.poll(() => scrollTopOfView(page)).toBeLessThan(before);
+  expect(await focused(page)).toBe('cin');
+  await expect(view).toBeVisible();
+
+  // A tap that only clears a selection does not focus. Headless Chromium selects nothing
+  // on a long press, so the selection a long press leaves is made here.
+  await page.evaluate(() => document.activeElement.blur());
+  await page.evaluate(() => {
+    const range = document.createRange();
+    const node = document.getElementById('copyText').firstChild;
+    range.setStart(node, 0);
+    range.setEnd(node, 8);
+    window.getSelection().removeAllRanges(); // addRange is ignored while a caret range exists
+    window.getSelection().addRange(range);
+  });
+  expect(await selectedText(page)).not.toBe('');
+  await viewStill(page); // a tap during a fling only stops it
+  await page.touchscreen.tap(Math.round(box.x + box.width - 20), y + 80);
+  await expect.poll(() => selectedText(page)).toBe('');
+  expect(await focused(page), 'tap that cleared a selection').not.toBe('terminal');
+  await expect(view).toBeVisible();
+
+  // A deliberate tap may take the focus from the compose box.
+  await page.locator('#cin').tap();
+  await page.touchscreen.tap(x, y);
+  await expect.poll(() => focused(page)).toBe('terminal');
+  await expect(view).toBeVisible();
+
+  expect(readFileSync(logFile).equals(want), 'the taps sent nothing').toBe(true);
+  expect(bad).toEqual([]);
+  await context.close();
+  killSessionSafe(sess);
+});
