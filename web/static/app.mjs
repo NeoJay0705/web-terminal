@@ -443,7 +443,12 @@ function onCurrentRenamed(newName, newId) {
     else lsDel(LAST_ID_KEY);
   }
   // A reconnect that found the name under another id: the old session is gone.
-  if (oldId && newId && newId !== oldId && !noticeKept) setNotice(MSG_REPLACED);
+  if (oldId && newId && newId !== oldId) {
+    const shown = $('notice').textContent;
+    if (!noticeKept) setNotice(MSG_REPLACED);
+    // A loss warning stays: both facts, kept as long as a new warning.
+    else if (!shown.endsWith(MSG_REPLACED)) setNotice(`${shown}；${MSG_REPLACED}`, { keep: true });
+  }
   setHeaderSession(newName);
   const item = (oldId ? state.sessions.find((s) => s.id === oldId) : null)
     || state.sessions.find((s) => s.name === oldName);

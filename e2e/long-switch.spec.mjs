@@ -11,6 +11,7 @@ const URL_ = () => process.env.WT_E2E_URL;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const lostText = (name) => `送到「${name}」的長文字可能沒有送完`;
 const WAIT_TEXT = '上一段長文字還在送，送完會自動連上';
+const REPLACED_TEXT = '原本的 session 已結束，已連到同名的新 session';
 
 function tmux(...args) {
   const env = { ...process.env, TMUX_TMPDIR: process.env.WT_E2E_TMUX_TMPDIR };
@@ -25,9 +26,9 @@ let tmpDir = null;
 const sessions = [];
 
 // A pane that stores every byte it receives, with bracketed paste on.
-async function recorder(name) {
+async function recorder(name, store = name) {
   sessions.push(name);
-  const file = path.join(tmpDir, `${name}.bin`);
+  const file = path.join(tmpDir, `${store}.bin`);
   tmux('new-session', '-d', '-s', name, '-x', '80', '-y', '24', '--', 'bash', '-c',
     `printf '\\033[?2004h'; stty raw -echo; exec 3>'${file}'; : >'${file}.ready'; exec cat >&3`);
   await expect.poll(() => { try { return !!statSync(`${file}.ready`); } catch { return false; } }).toBe(true);
@@ -208,6 +209,56 @@ test.describe('over a 100 KB/s link', () => {
     await page.keyboard.type('AFTER');
     await arrives(a, Buffer.concat([pasted(text), Buffer.from('AFTER')]));
     expect(b.size()).toBe(0);
+    expect(bad).toEqual([]);
+    await context.close();
+  });
+
+  test('a cut long send and a new session of the same name are both shown, as long as a loss warning', async () => {
+    const bad = [];
+    const a = await recorder('ls-new-a');
+    const b = await recorder('ls-new-b');
+    const { context, page } = await open(browser, a.name, bad);
+    await prepare(page, b.name);
+    const storedId = () => page.evaluate(() => localStorage.getItem('wt.lastSessionId'));
+    const oldId = await storedId();
+    const notice = page.locator('#notice');
+    const both = `${lostText(a.name)}；${REPLACED_TEXT}`;
+
+    // The page cannot reconnect until the session has been replaced.
+    let release = null;
+    let held = 0;
+    const gate = new Promise((resolve) => { release = resolve; });
+    await page.route('**/api/me', async (route) => { held++; await gate; await route.continue(); });
+
+    const text = makeText(1 << 20);
+    await send(page, text);
+    await sleep(500);
+    expect(a.size()).toBeLessThan(pasted(text).length); // pongs are outstanding
+    proxy.cut();
+    await expect(notice).toHaveText(lostText(a.name));
+    tmux('kill-session', '-t', `=${a.name}`);
+    const fresh = await recorder(a.name, 'ls-new-a-again');
+    await sleep(3000); // tells the two six-second periods apart
+    expect(held, 'the page is waiting to reconnect').toBe(1);
+    release();
+
+    // While the loss warning alone would still be on screen.
+    await expect(notice).toHaveText(both, { timeout: 2000 });
+    const shownAt = Date.now();
+    await expect(page.locator('#drawerNotice')).toHaveText(both);
+    await connected(page, a.name);
+    expect(await storedId()).not.toBe(oldId);
+    await page.locator('#term').click();
+    await page.keyboard.type('to-the-new-one');
+    await expect.poll(() => fresh.read().toString()).toBe('to-the-new-one');
+
+    await switchTo(page, b.name); // protected: switching keeps it
+    await connected(page, b.name);
+    await expect(notice).toHaveText(both);
+    await sleep(shownAt + 5000 - Date.now()); // the loss warning alone would be gone by now
+    await expect(notice).toHaveText(both);
+    await expect(notice).toBeHidden({ timeout: 3000 });
+
     expect(bad).toEqual([]);
     await context.close();
   });
