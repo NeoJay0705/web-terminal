@@ -171,12 +171,14 @@ scripts/replace.sh rollback --dir <目錄> --pid <行程編號> --port <埠> --l
 | `3` | 新版在 20 秒內未開始監聽，工具已自動換回先前的版本 |
 | `4` | 舊程序無法結束，或啟動失敗且無法自動換回；服務目前已停止，需要人工處理 |
 
-**遇到結束碼 `4`（服務已停止）時的處理**：請重新登入一個乾淨的 shell（避免殘留測試環境變數），切換到 `<目錄>`，將工具最後一行印出的備份檔（`web-terminal.prev` 或 `web-terminal.undone`）複製成 `web-terminal`，再手動啟動：如果工具的最後一行說舊程序還沒結束，`web-terminal` 沒有被更換，等該程序結束後直接執行下面的啟動指令即可。
+**遇到結束碼 `4`（服務已停止）時的處理**：請重新登入一個乾淨的 shell（避免殘留測試環境變數），切換到 `<目錄>`，將工具最後一行印出的備份檔（`web-terminal.prev` 或 `web-terminal.undone`）複製成 `web-terminal`，再手動啟動：
 
 ```sh
 cp -f <備份檔> web-terminal                                   # 例如 web-terminal.prev 或 web-terminal.undone
 setsid ./web-terminal serve </dev/null >><記錄檔> 2>&1 &      # 若原先有其他旗標（例如 --port <埠>）請一併加上
 ```
+
+如果工具最後一行寫的是 `start it by hand when process <編號> is gone`，表示舊程序還沒結束，`web-terminal` 也沒有被更換；等該程序結束後，直接執行上面第二行的啟動指令即可。
 
 若決定換回舊版且不再需要 Pi 複製，可同時依上方「複製與 tmux 設定」的還原步驟改回 `set-clipboard`。
 
