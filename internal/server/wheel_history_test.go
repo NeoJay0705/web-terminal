@@ -218,20 +218,31 @@ func TestWebSocket_WheelDecisionTable(t *testing.T) {
 		if err := os.WriteFile(sample, []byte(sb.String()), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		h.mustRunTmux(t, "-f", "/dev/null", "new-session", "-d", "-s", "wh-less", "-x", "80", "-y", "24", "--", "less", sample)
+		script := fmt.Sprintf(
+			"for i in $(seq 1 60); do printf 'BG-HIST-%%03d\\n' \"$i\"; done; exec less %s",
+			shellSingleQuote(sample),
+		)
+		h.mustRunTmux(t, "-f", "/dev/null", "new-session", "-d", "-s", "wh-less", "-x", "80", "-y", "24", "--", "bash", "-c", script)
 
 		deadline := time.Now().Add(5 * time.Second)
 		ready := false
+		var lastState string
 		for time.Now().Before(deadline) {
-			out, err := h.runTmux(t, "display-message", "-p", "-t", "=wh-less:", "#{alternate_on} #{mouse_any_flag} #{pane_in_mode}")
-			if err == nil && strings.TrimSpace(out) == "1 0 0" {
-				ready = true
-				break
+			out, err := h.runTmux(t, "display-message", "-p", "-t", "=wh-less:", "#{alternate_on} #{mouse_any_flag} #{pane_in_mode} #{history_size}")
+			if err == nil {
+				lastState = strings.TrimSpace(out)
+				var alt, ma, mode, hs int
+				if _, scanErr := fmt.Sscanf(lastState, "%d %d %d %d", &alt, &ma, &mode, &hs); scanErr == nil {
+					if alt == 1 && ma == 0 && mode == 0 && hs > 0 {
+						ready = true
+						break
+					}
+				}
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
 		if !ready {
-			t.Fatal("less did not reach alternate_on=1 mouse_any_flag=0 pane_in_mode=0")
+			t.Fatalf("less did not reach alternate_on=1 mouse_any_flag=0 pane_in_mode=0 history_size>0 (last=%q)", lastState)
 		}
 
 		conn, _, err := h.dialWS(t, "/ws?session=wh-less&cols=80&rows=24", cookie, h.origin)
@@ -240,6 +251,12 @@ func TestWebSocket_WheelDecisionTable(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		waitWSClientAttached(t, h, "wh-less")
+
+		stateAfterAttach := strings.TrimSpace(h.mustRunTmux(t, "display-message", "-p", "-t", "=wh-less:", "#{alternate_on} #{mouse_any_flag} #{pane_in_mode} #{history_size}"))
+		var alt, ma, mode, hs int
+		if _, err := fmt.Sscanf(stateAfterAttach, "%d %d %d %d", &alt, &ma, &mode, &hs); err != nil || alt != 1 || ma != 0 || mode != 0 || hs <= 0 {
+			t.Fatalf("less pane state after attach = %q, want alternate_on=1 mouse_any_flag=0 pane_in_mode=0 history_size>0", stateAfterAttach)
+		}
 
 		beforeScreen := h.mustRunTmux(t, "capture-pane", "-p", "-t", "=wh-less:")
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
