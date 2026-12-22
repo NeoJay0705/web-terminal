@@ -22,6 +22,8 @@ const FONT_KEY = 'wt.fontSize';
 const MSG_UNREACHABLE = '無法連線（網路中斷或安全檢查未通過）';
 const MSG_OLD_SERVER = '服務版本較舊，請重新整理網頁';
 const MSG_REPLACED = '原本的 session 已結束，已連到同名的新 session';
+const MSG_SEND_WAIT = '上一段長文字還在送，送完會自動連上';
+const msgSendLost = (name) => `送到「${name}」的長文字可能沒有送完`;
 const DRAG_EDGE_PX = 40;
 const DRAG_SCROLL_STEP = 8;
 
@@ -81,7 +83,7 @@ function showLogin(msg) {
   voice.reset();
   copier.dismiss();
   $('micBtn').hidden = true;
-  conn.detach();
+  conn.shutdown();
   wheelAcc.reset();
   touchScroller.cancel(false);
   state.current = null;
@@ -104,15 +106,17 @@ function setLoginError(msg) {
 }
 
 let noticeTimer = null;
-function setNotice(msg) {
+let noticeKept = false; // a loss warning: switching and automatic messages leave it
+function setNotice(msg, { ms = 6000, keep = false } = {}) {
   clearTimeout(noticeTimer);
+  noticeKept = keep;
   const text = msg || '';
   for (const id of ['notice', 'drawerNotice']) {
     const el = $(id);
     el.textContent = text;
     el.classList.toggle('hidden', !text);
   }
-  if (text) noticeTimer = setTimeout(() => setNotice(''), 6000);
+  if (text && ms) noticeTimer = setTimeout(() => setNotice(''), ms);
   scheduleFit();
 }
 
@@ -432,7 +436,7 @@ function onCurrentRenamed(newName, newId) {
     else lsDel(LAST_ID_KEY);
   }
   // A reconnect that found the name under another id: the old session is gone.
-  if (oldId && newId && newId !== oldId) setNotice(MSG_REPLACED);
+  if (oldId && newId && newId !== oldId && !noticeKept) setNotice(MSG_REPLACED);
   setHeaderSession(newName);
   const item = (oldId ? state.sessions.find((s) => s.id === oldId) : null)
     || state.sessions.find((s) => s.name === oldName);
@@ -453,6 +457,11 @@ const conn = new Connection({
   onGone: (msg) => showListOrEmpty(msg),
   onScrollback: () => { if (state.current !== null) scrollView.openFromWheel(); },
   onSession: (name, id) => onCurrentRenamed(name, id),
+  onSendLost: (name) => setNotice(msgSendLost(name), { keep: true }),
+  onHold: (held) => {
+    if (held) setNotice(MSG_SEND_WAIT, { ms: 0 });
+    else if ($('notice').textContent === MSG_SEND_WAIT) setNotice('');
+  },
 });
 
 function attach(name, id) {
@@ -464,7 +473,7 @@ function attach(name, id) {
   lsSet(LAST_KEY, name);
   if (resolvedId) lsSet(LAST_ID_KEY, resolvedId);
   else lsDel(LAST_ID_KEY);
-  setNotice('');
+  if (!noticeKept) setNotice('');
   setHeaderSession(name);
   updateEmpty();
   closeDrawer();
@@ -510,7 +519,7 @@ async function showListOrEmpty(msg) {
   }
   setHeaderSession(null);
   updateEmpty();
-  if (msg) setNotice(msg);
+  if (msg && !noticeKept) setNotice(msg);
   if (state.sessions.length) openDrawer();
   else closeDrawer();
 }
@@ -1157,6 +1166,11 @@ function setupUi() {
     if (document.visibilityState === 'visible') wake();
   });
   window.addEventListener('online', wake);
+  window.addEventListener('beforeunload', (e) => {
+    if (!conn.sendPending) return;
+    e.preventDefault();
+    e.returnValue = ''; // older browsers
+  });
 }
 
 function wake() {

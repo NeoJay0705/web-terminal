@@ -52,9 +52,59 @@ export function backoffDelay(attempt) {
 
 const encoder = new TextEncoder();
 
+function closeSocket(ws) {
+  ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+  try {
+    ws.close();
+  } catch {
+    /* ignore */
+  }
+}
+
+// A detached socket that still has to deliver a long send. It shows nothing and
+// sends nothing; it closes when every pong is back, or LONG_PONG_TIMEOUT_MS
+// after the last one. onEnd(this, delivered, closeCode) is called once.
+class Finishing {
+  constructor(ws, name, id, pongs, onEnd) {
+    Object.assign(this, { ws, name, id, pongs, onEnd, timer: null });
+    ws.onopen = ws.onerror = null;
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') return;
+      let msg = null;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (!msg || msg.t !== 'pong') return;
+      if (--this.pongs > 0) this.arm();
+      else this.end(true);
+    };
+    ws.onclose = (ev) => this.end(false, ev.code);
+    this.arm();
+  }
+
+  arm() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.end(false), LONG_PONG_TIMEOUT_MS);
+  }
+
+  cancel() {
+    clearTimeout(this.timer);
+    closeSocket(this.ws);
+  }
+
+  end(delivered, code) {
+    this.cancel();
+    this.onEnd(this, delivered, code);
+  }
+}
+
 // opts: api, getSize() -> {cols, rows}, onData(Uint8Array), onReset(),
 //       onStatus('connecting'|'connected'|'retrying'|'failed'), onAuthLost(), onGone(msg),
-//       onScrollback(), onSession(name, id)
+//       onScrollback(), onSession(name, id),
+//       onSendLost(name): a long send to that session may be incomplete,
+//       onHold(held): attaching waits for an earlier long send to the same session
 export class Connection {
   constructor(opts) {
     this.o = opts;
@@ -70,11 +120,19 @@ export class Connection {
     this.pongTimer = null;
     this.pongIsLong = false;
     this.pendingPings = 0;
+    this.longPongs = 0; // pongs still due before the last long send is delivered
+    this.finishing = []; // detached sockets still delivering a long send
+    this.held = false;
     this.run = 0;
   }
 
   get isOpen() {
     return !!this.ws && this.ws.readyState === 1;
+  }
+
+  // Is any long send still on its way?
+  get sendPending() {
+    return this.longPongs > 0 || this.finishing.length > 0;
   }
 
   attach(name, id = null) {
@@ -89,6 +147,7 @@ export class Connection {
   }
 
   detach() {
+    this.finishSocket(); // while name and id are still known
     this.active = false;
     this.name = null;
     this.id = null;
@@ -97,6 +156,58 @@ export class Connection {
     this.timer = null;
     this.stopHeartbeat();
     this.dropSocket();
+    this.hold(false);
+  }
+
+  // Logout or lost login: close everything at once, without notices.
+  shutdown() {
+    this.longPongs = 0;
+    for (const f of this.finishing) f.cancel();
+    this.finishing = [];
+    this.detach();
+  }
+
+  // Before a detach: keep the socket in the background while a long send is on it.
+  finishSocket() {
+    if (this.longPongs === 0) return;
+    if (!this.isOpen) {
+      this.reportLost();
+      return;
+    }
+    this.finishing.push(new Finishing(
+      this.ws, this.name, this.id, this.pendingPings,
+      (f, delivered, code) => this.finished(f, delivered, code),
+    ));
+    this.ws = null;
+    this.longPongs = 0;
+  }
+
+  finished(f, delivered, code) {
+    this.finishing = this.finishing.filter((x) => x !== f);
+    if (code === 4401) {
+      this.o.onAuthLost();
+      return;
+    }
+    if (!delivered && this.o.onSendLost) this.o.onSendLost(f.name);
+    if (this.held && this.active && !this.ws) this.openSocket();
+  }
+
+  // The active socket is about to be discarded.
+  reportLost() {
+    if (this.longPongs === 0) return;
+    this.longPongs = 0;
+    if (this.o.onSendLost) this.o.onSendLost(this.name);
+  }
+
+  // Is an earlier long send to the current session still on its way?
+  blocked() {
+    return this.finishing.some((f) => (f.id && this.id ? f.id === this.id : f.name === this.name));
+  }
+
+  hold(held) {
+    if (this.held === held) return;
+    this.held = held;
+    if (this.o.onHold) this.o.onHold(held);
   }
 
   send(data) {
@@ -111,7 +222,10 @@ export class Connection {
     const longSend = data.length > LONG_SEND_BYTES;
     for (const part of chunkBytes(data)) {
       this.ws.send(part);
-      if (longSend) this.sendPing(LONG_PONG_TIMEOUT_MS);
+      if (longSend) {
+        this.sendPing(LONG_PONG_TIMEOUT_MS);
+        this.longPongs = this.pendingPings;
+      }
     }
   }
 
@@ -133,17 +247,16 @@ export class Connection {
     this.clearConnectTimer();
     const ws = this.ws;
     this.ws = null;
-    if (!ws) return;
-    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-    try {
-      ws.close();
-    } catch {
-      /* ignore */
-    }
+    if (ws) closeSocket(ws);
   }
 
   openSocket() {
     this.dropSocket();
+    // A second client now could type into the middle of the unfinished text.
+    if (this.blocked()) {
+      this.hold(true);
+      return;
+    }
     const { cols, rows } = this.o.getSize();
     const loc = this.o.location || location;
     const WS = this.o.WebSocket || WebSocket;
@@ -173,6 +286,7 @@ export class Connection {
       opened = true;
       this.attempt = 0;
       this.failed = false;
+      this.hold(false);
       this.o.onReset(); // tmux redraws the screen after attach
       this.o.onStatus('connected');
       this.startHeartbeat();
@@ -201,6 +315,7 @@ export class Connection {
       if (this.ws !== ws) return;
       this.clearConnectTimer();
       this.ws = null;
+      this.reportLost();
       this.stopHeartbeat();
       if (ev.code === 4401) {
         this.detach();
@@ -217,6 +332,7 @@ export class Connection {
   // Connection lost (or never established): schedule a backoff retry.
   lost(opened) {
     if (!this.active) return;
+    this.hold(false); // no longer waiting for an earlier send
     if (!opened) this.failed = true;
     this.o.onStatus(this.failed ? 'failed' : 'retrying');
     this.schedule();
@@ -236,6 +352,7 @@ export class Connection {
     if (!this.active) return;
     clearTimeout(this.timer);
     this.timer = null;
+    this.reportLost();
     this.stopHeartbeat();
     this.dropSocket();
     const run = ++this.run;
@@ -283,6 +400,7 @@ export class Connection {
     clearInterval(this.hb);
     this.hb = null;
     this.pendingPings = 0;
+    this.longPongs = 0;
     this.clearPong();
   }
 
@@ -304,6 +422,7 @@ export class Connection {
 
   onPong() {
     if (this.pendingPings > 0) this.pendingPings--;
+    if (this.longPongs > 0) this.longPongs--;
     if (this.pendingPings === 0) {
       this.clearPong();
     } else {
@@ -333,6 +452,7 @@ export class Connection {
   // No pong in time: close and reconnect.
   dead() {
     if (!this.active) return;
+    this.reportLost();
     this.stopHeartbeat();
     this.dropSocket();
     this.lost(true);
@@ -340,7 +460,7 @@ export class Connection {
 
   // visibilitychange (visible) / online: reconnect immediately if not open.
   wake() {
-    if (!this.active) return;
+    if (!this.active || this.blocked()) return;
     if (this.isOpen) {
       this.ping(); // verify a possibly half-dead socket
       return;
