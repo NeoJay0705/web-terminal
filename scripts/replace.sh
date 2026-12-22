@@ -84,11 +84,16 @@ start() { # start HASH: run $BIN as the old process ran; succeed when it listens
   done
   return 1
 }
-stop() { # stop PID: TERM, then KILL after 15 s (tmux sessions are not its children)
+gone() { # PID has ended; a zombie counts once its port is free (its parent may never collect it)
+  local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+  [[ ${s##*) } == Z* ]] && [ -z "$(ss -H -ltn "sport = :$PORT")" ]
+}
+stop() { # stop PID: TERM, KILL after 15 s, give up after 20 s (tmux sessions are not its children)
+  local t=$SECONDS killed=''
   kill -TERM "$1" 2>/dev/null
-  local end=$((SECONDS + 15))
-  while kill -0 "$1" 2>/dev/null; do
-    [ $SECONDS -lt $end ] || kill -KILL "$1" 2>/dev/null
+  until gone "$1"; do
+    [ $((SECONDS - t)) -lt 20 ] || { echo "process $1 does not end" >&2; return 1; }
+    [ -n "$killed" ] || [ $((SECONDS - t)) -lt 15 ] || { kill -KILL "$1" 2>/dev/null; killed=1; }
     sleep 0.1
   done
 }
@@ -98,14 +103,18 @@ SETSID=$(command -v setsid)
 put "$NEW" "$DIR/web-terminal.next" "$NEWH" || die "cannot prepare the new binary; the service was not touched"
 put "/proc/$PID/exe" "$DIR/$KEEP" "$OLDH" || die "cannot keep the running binary; the service was not touched"
 trap : HUP INT TERM PIPE # do not stop half way
-stop "$PID"
+if ! stop "$PID"; then
+  rm -f -- "$DIR/web-terminal.next"
+  echo "SERVICE IS DOWN: nothing was started and $BIN is unchanged; start it by hand when process $PID is gone" >&2
+  exit 4
+fi
 if mv -f -- "$DIR/web-terminal.next" "$BIN" && start "$NEWH"; then
   echo "OK: $MODE done, process $CUR runs $NEWH"
   exit 0
 fi
 echo "FAILED: the binary did not start (see the log); switching back" >&2
-[ -z "${CUR:-}" ] || stop "$CUR"
-if put "$DIR/$KEEP" "$BIN" "$OLDH" && start "$OLDH"; then
+ENDED=1; [ -z "${CUR:-}" ] || stop "$CUR" || ENDED=''
+if put "$DIR/$KEEP" "$BIN" "$OLDH" && [ -n "$ENDED" ] && start "$OLDH"; then
   echo "SWITCHED BACK: process $CUR runs the version from before, $OLDH" >&2
   exit 3
 fi
