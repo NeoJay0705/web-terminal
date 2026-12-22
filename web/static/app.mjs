@@ -7,6 +7,7 @@ import {
   ScrollAccumulator, TouchScroller, feedWheel, keySequence, lineEdgeHandler, shiftEnterHandler, submitCompose,
 } from './input.mjs';
 import { Copier, parseOsc52 } from './clipboard.mjs';
+import { ScrollView, viewKey } from './scrollview.mjs';
 import { applyTheme, loadTheme, nextTheme, saveTheme, termTheme } from './theme.mjs';
 import {
   VoiceController, appendText, createBrowserRecorder, voiceSupported, voiceTranscribeUrl,
@@ -26,12 +27,16 @@ let currentTheme = loadTheme();
 const state = {
   sessions: [],
   current: null,
+  currentId: null,
   term: null,
   fit: null,
   closing: null,
   bootAttempt: 0,
   bootTimer: null,
 };
+
+let viewMouseDown = false;
+let swallowEscUp = false;
 
 let pendingSession = null;
 {
@@ -65,8 +70,11 @@ function showLogin(msg) {
   wheelAcc.reset();
   touchScroller.cancel(false);
   state.current = null;
+  state.currentId = null;
+  viewMouseDown = false;
+  swallowEscUp = false;
   if (state.term) state.term.reset();
-  $('copyView').classList.add('hidden');
+  scrollView.reset();
   showView('login');
   setLoginError(msg);
   $('loginBtn').disabled = false;
@@ -136,9 +144,43 @@ function ensureTerm() {
   term.loadAddon(new Unicode11Addon());
   term.unicode.activeVersion = '11';
   term.open($('term'));
-  // Shift+Enter -> \n and Cmd+Left/Right -> Home/End once on keydown; hide all three key events from xterm.
-  term.attachCustomKeyEventHandler((e) =>
-    shiftEnterHandler(e, (d) => conn.send(d)) && lineEdgeHandler(e, (d) => conn.send(d)));
+  // While the scrolled view is active, route keys through viewKey before xterm sees them.
+  term.attachCustomKeyEventHandler((e) => {
+    if (swallowEscUp && e.key === 'Escape' && e.type !== 'keydown') {
+      if (e.type === 'keyup') swallowEscUp = false;
+      e.preventDefault();
+      return false;
+    }
+    if (e.type === 'keydown') swallowEscUp = false;
+
+    if (scrollView.isActive) {
+      const kind = viewKey(e);
+      if (kind === 'ignore') return false;
+      if (kind === 'scroll') {
+        e.preventDefault();
+        if (e.type === 'keydown') handleViewScrollKey(e.key);
+        return false;
+      }
+      if (kind === 'back') {
+        e.preventDefault();
+        if (e.type === 'keydown') {
+          swallowEscUp = true;
+          scrollView.back();
+        }
+        return false;
+      }
+      if (e.type === 'keyup') return false;
+      scrollView.typed();
+    }
+    return shiftEnterHandler(e, (d) => conn.send(d)) && lineEdgeHandler(e, (d) => conn.send(d));
+  });
+  // Capture input/composition/paste on xterm's helper textarea so IME, paste, and dictation close the view.
+  const ta = term.textarea || $('term').querySelector('.xterm-helper-textarea');
+  if (ta) {
+    ta.addEventListener('compositionstart', () => scrollView.typed(), { capture: true });
+    ta.addEventListener('paste', () => scrollView.typed(), { capture: true });
+    ta.addEventListener('input', () => scrollView.typed(), { capture: true });
+  }
   // OSC 52: write-only (read requests "?" are ignored and never answered).
   term.parser.registerOscHandler(52, (data) => {
     const text = parseOsc52(data);
@@ -175,7 +217,86 @@ function cellHeight() {
   return (term.options.fontSize || 13) * (term.options.lineHeight || 1);
 }
 
-const wheelAcc = new ScrollAccumulator((dir, n) => conn.sendWheel(dir, n));
+const isFinePointer = () => matchMedia('(pointer: fine)').matches;
+const focusTermIfDesktop = () => { if (isFinePointer() && state.term) state.term.focus(); };
+const isAtBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+
+function syncCopyTextFont() {
+  const term = state.term;
+  if (!term) return;
+  const pre = $('copyText');
+  pre.style.fontSize = `${term.options.fontSize || 13}px`;
+  pre.style.lineHeight = `${cellHeight()}px`;
+}
+
+function hasViewSelection() {
+  const sel = window.getSelection && window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.toString()) return false;
+  const pre = $('copyText');
+  return pre.contains(sel.anchorNode) || pre.contains(sel.focusNode);
+}
+
+function handleViewScrollKey(key) {
+  if (scrollView.state !== 'open') return;
+  const pre = $('copyText');
+  const ch = cellHeight();
+  const pagePx = Math.max(ch, pre.clientHeight - ch);
+  if (key === 'ArrowUp') pre.scrollTop = Math.max(0, pre.scrollTop - ch);
+  else if (key === 'ArrowDown') pre.scrollTop += ch;
+  else if (key === 'PageUp') pre.scrollTop = Math.max(0, pre.scrollTop - pagePx);
+  else if (key === 'PageDown') pre.scrollTop += pagePx;
+  else if (key === 'Home') pre.scrollTop = 0;
+  else if (key === 'End') pre.scrollTop = pre.scrollHeight;
+  else return;
+  if (!isAtBottom(pre)) scrollView.scrolled(false);
+}
+
+const scrollView = new ScrollView({
+  load: () => {
+    const name = state.current;
+    const id = state.currentId;
+    if (name === null) return Promise.reject(new Error('no session'));
+    return api.history(name, id);
+  },
+  showLoading: () => {
+    syncCopyTextFont();
+    const pre = $('copyText');
+    pre.textContent = '讀取中…';
+    $('copyView').classList.remove('hidden');
+    focusTermIfDesktop();
+  },
+  show: (text) => {
+    syncCopyTextFont();
+    const pre = $('copyText');
+    pre.textContent = text;
+    $('copyView').classList.remove('hidden');
+    pre.scrollTop = Math.max(0, pre.scrollHeight - pre.clientHeight);
+  },
+  hide: () => {
+    $('copyView').classList.add('hidden');
+    wheelAcc.reset();
+  },
+  scrollBy: (dir, lines) => {
+    const pre = $('copyText');
+    const dy = lines * cellHeight();
+    pre.scrollTop += dir === 'up' ? -dy : dy;
+    if (!isAtBottom(pre)) scrollView.scrolled(false);
+  },
+  sendWheel: (dir, n) => conn.sendWheel(dir, n),
+  focusTerm: focusTermIfDesktop,
+  onLoading: (loading) => {
+    $('historyBtn').disabled = loading;
+  },
+  onError: (e) => {
+    if (isAuthError(e)) { showLogin(); return; }
+    if (e && e.status === 404) { showListOrEmpty('session 已結束'); return; }
+    setNotice('無法取得歷史');
+  },
+  hasSelection: hasViewSelection,
+  isMouseDown: () => viewMouseDown,
+});
+
+const wheelAcc = new ScrollAccumulator((dir, n) => scrollView.wheel(dir, n));
 const touchScroller = new TouchScroller(wheelAcc, cellHeight);
 
 // Listeners only on #term (history overlay and empty state are siblings: native scroll/selection kept).
@@ -207,6 +328,7 @@ function doFit() {
   try {
     state.fit.fit();
   } catch { /* container not measurable yet */ }
+  syncCopyTextFont();
   conn.sendResize(term.cols, term.rows);
 }
 
@@ -253,23 +375,28 @@ const conn = new Connection({
   onStatus,
   onAuthLost: () => showLogin(),
   onGone: (msg) => showListOrEmpty(msg),
+  onScrollback: () => { if (state.current !== null) scrollView.openFromWheel(); },
 });
 
-function attach(name) {
+function attach(name, id) {
+  const sess = state.sessions.find((s) => s.name === name);
   state.current = name;
+  state.currentId = id ?? (sess && sess.id ? sess.id : null);
   lsSet(LAST_KEY, name);
   setNotice('');
   setHeaderSession(name);
   updateEmpty();
   closeDrawer();
-  $('copyView').classList.add('hidden');
+  viewMouseDown = false;
+  swallowEscUp = false;
+  scrollView.reset();
   wheelAcc.reset();
   touchScroller.cancel(false);
   ensureTerm();
   state.term.reset();
   doFit();
   conn.attach(name);
-  if (matchMedia('(pointer: fine)').matches) state.term.focus();
+  focusTermIfDesktop();
 }
 
 function detachCurrent() {
@@ -277,10 +404,13 @@ function detachCurrent() {
   $('banner').classList.add('hidden');
   if (state.current !== null && lsGet(LAST_KEY) === state.current) lsDel(LAST_KEY);
   state.current = null;
+  state.currentId = null;
+  viewMouseDown = false;
+  swallowEscUp = false;
   wheelAcc.reset();
   touchScroller.cancel(false);
   if (state.term) state.term.reset();
-  $('copyView').classList.add('hidden');
+  scrollView.reset();
   setHeaderSession(null);
   updateEmpty();
 }
@@ -334,6 +464,7 @@ async function boot() {
       attach(wanted);
     } else {
       state.current = null;
+      state.currentId = null;
       setHeaderSession(null);
       updateEmpty();
       setNotice(`找不到 session「${wanted}」`);
@@ -346,6 +477,7 @@ async function boot() {
     attach(last);
   } else {
     state.current = null;
+    state.currentId = null;
     setHeaderSession(null);
     updateEmpty();
     if (list.length) openDrawer();
@@ -382,7 +514,7 @@ function renderSessions() {
     close.addEventListener('click', (e) => { e.stopPropagation(); askClose(s.name); });
     row.addEventListener('click', () => {
       if (s.name === state.current) closeDrawer();
-      else attach(s.name);
+      else attach(s.name, s.id || null);
     });
     row.append(meta, close);
     box.appendChild(row);
@@ -462,8 +594,9 @@ async function createSession() {
   try {
     const r = await api.createSession(name);
     closeModal('newModal');
-    state.sessions = state.sessions.concat([{ name: r.name, windows: 1, others: 0 }]);
-    attach(r.name);
+    const id = r && r.id ? r.id : null;
+    state.sessions = state.sessions.concat([{ id, name: r.name, windows: 1, others: 0 }]);
+    attach(r.name, id);
   } catch (e) {
     if (isAuthError(e)) return showLogin();
     if (e && e.status === 400) fail('名稱不合法');
@@ -475,22 +608,9 @@ async function createSession() {
 
 /* ---------------------------------------------------------------- history */
 
-async function openHistory() {
-  const name = state.current;
-  if (name === null) { setNotice('請先選擇 session'); return; }
-  let text;
-  try {
-    text = await api.history(name);
-  } catch (e) {
-    if (isAuthError(e)) return showLogin();
-    if (e && e.status === 404) return showListOrEmpty('session 已結束');
-    setNotice('無法取得歷史');
-    return;
-  }
-  const pre = $('copyText');
-  pre.textContent = text;
-  $('copyView').classList.remove('hidden');
-  pre.scrollTop = pre.scrollHeight;
+function openHistory() {
+  if (state.current === null) { setNotice('請先選擇 session'); return; }
+  scrollView.openFromButton();
 }
 
 /* ------------------------------------------------------------- fullscreen */
@@ -522,7 +642,10 @@ function setupKeys() {
   for (const b of document.querySelectorAll('#keys button')) {
     noFocus(b, () => {
       const seq = keySequence(b.dataset.k);
-      if (seq !== null) conn.send(seq);
+      if (seq !== null) {
+        scrollView.typed();
+        conn.send(seq);
+      }
     });
   }
 }
@@ -538,6 +661,7 @@ function setupCompose() {
         setNotice('尚未連線');
         return;
       }
+      scrollView.typed();
       submitCompose('', (d) => conn.send(d), (t) => state.term && state.term.paste(t));
       return;
     }
@@ -545,6 +669,7 @@ function setupCompose() {
       setNotice('尚未連線，文字已保留在輸入框');
       return;
     }
+    scrollView.typed();
     copier.fromUser(text, 'send');
     submitCompose(text, (d) => conn.send(d), (t) => state.term && state.term.paste(t));
     cin.value = '';
@@ -650,7 +775,8 @@ function setupUi() {
   applyTheme(currentTheme, { doc: document }); // normally already done by theme-init.js
   updateThemeBtn();
   $('historyBtn').addEventListener('click', openHistory);
-  $('copyDoneBtn').addEventListener('click', () => $('copyView').classList.add('hidden'));
+  $('copyDoneBtn').addEventListener('click', () => scrollView.back());
+  $('copyText').addEventListener('scroll', () => scrollView.scrolled(isAtBottom($('copyText'))), { passive: true });
   $('newBtn').addEventListener('click', openNew);
   $('emptyNew').addEventListener('click', openNew);
   $('emptyList').addEventListener('click', openDrawer);
@@ -721,20 +847,36 @@ function setupClipboard() {
   $('term').addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse') selSource = 'term';
   });
-  $('copyText').addEventListener('pointerdown', (e) => {
-    if (e.pointerType === 'mouse') selSource = 'copyText';
+  $('copyView').addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse') {
+      selSource = 'copyView';
+      viewMouseDown = true;
+    }
   });
-  document.addEventListener('pointercancel', () => { selSource = null; });
+  document.addEventListener('pointercancel', () => {
+    selSource = null;
+    viewMouseDown = false;
+  });
+  window.addEventListener('blur', () => {
+    selSource = null;
+    viewMouseDown = false;
+  });
   document.addEventListener('pointerup', (e) => {
+    if (e.pointerType === 'mouse') viewMouseDown = false;
     if (!selSource) return;
     const src = selSource;
     selSource = null;
     if (e.pointerType !== 'mouse') return;
     setTimeout(() => {
-      const text = src === 'term'
-        ? (state.term ? state.term.getSelection() : '')
-        : (window.getSelection ? window.getSelection().toString() : '');
-      if (text) copier.fromUser(text, 'select');
+      if (src === 'term') {
+        const text = state.term ? state.term.getSelection() : '';
+        if (text) copier.fromUser(text, 'select');
+      } else {
+        const text = hasViewSelection() ? window.getSelection().toString() : '';
+        if (text) copier.fromUser(text, 'select');
+        // Always return focus to the terminal after a mouse release in the view so IME typing is not lost (P21).
+        if (state.term) state.term.focus();
+      }
     }, 0);
   });
 }

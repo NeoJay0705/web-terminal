@@ -53,7 +53,8 @@ export function backoffDelay(attempt) {
 const encoder = new TextEncoder();
 
 // opts: api, getSize() -> {cols, rows}, onData(Uint8Array), onReset(),
-//       onStatus('connecting'|'connected'|'retrying'|'failed'), onAuthLost(), onGone(msg)
+//       onStatus('connecting'|'connected'|'retrying'|'failed'), onAuthLost(), onGone(msg),
+//       onScrollback()
 export class Connection {
   constructor(opts) {
     this.o = opts;
@@ -179,7 +180,9 @@ export class Connection {
         } catch {
           return;
         }
-        if (msg && msg.t === 'pong') this.onPong();
+        if (!msg) return;
+        if (msg.t === 'pong') this.onPong();
+        else if (msg.t === 'scrollback' && this.o.onScrollback) this.o.onScrollback();
       } else {
         this.o.onData(new Uint8Array(ev.data));
       }

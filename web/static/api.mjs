@@ -142,8 +142,11 @@ export const api = {
     const r = await request('DELETE', `/api/sessions/${enc(name)}`);
     if (!r.ok && r.status !== 404) throw new ApiError(r.status, await readJson(r));
   },
-  async history(name) {
-    const r = await request('GET', `/api/sessions/${enc(name)}/history`);
+  async history(name, id) {
+    const path = id
+      ? `/api/sessions/${enc(name)}/history?id=${enc(id)}`
+      : `/api/sessions/${enc(name)}/history`;
+    const r = await request(id ? 'POST' : 'GET', path);
     if (!r.ok) throw new ApiError(r.status, null);
     return r.text();
   },

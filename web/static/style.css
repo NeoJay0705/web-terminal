@@ -19,6 +19,7 @@ body { position: fixed; left: 0; right: 0; top: var(--vtop); height: var(--vh); 
 button { font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line);
   border-radius: 6px; padding: 6px 10px; cursor: pointer; }
 button:active { background: var(--btn-active); }
+button:disabled { opacity: .5; cursor: default; }
 .hidden, [hidden] { display: none !important; }
 
 /* ---------- Login ---------- */
@@ -104,12 +105,15 @@ header .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-ove
 .row { display: flex; gap: 8px; } .row button { flex: 1; }
 .danger { background: var(--err); color: #fff; border: 0; }
 
-/* history view */
-#copyView { position: absolute; inset: 0; background: var(--hist-bg); z-index: 5; display: flex; flex-direction: column; }
-#copyView .bar { display: flex; gap: 6px; padding: 6px; background: var(--hist-bar); align-items: center; font-size: 13px; }
-#copyView .bar span { flex: 1; color: var(--warn); }
-#copyText { flex: 1; margin: 0; padding: 8px; overflow: auto; user-select: text; -webkit-user-select: text;
-  font: 13px/1.35 ui-monospace, "SF Mono", Menlo, "Noto Sans Mono CJK TC", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* history / scrolled view */
+#copyView { position: absolute; inset: 0; background: var(--hist-bg); z-index: 5; display: flex; flex-direction: column; overflow: hidden; }
+#copyView .bar { display: flex; gap: 6px; padding: 6px 8px; background: var(--hist-bar); align-items: center; font-size: 13px; flex: 0 0 auto; }
+#copyView .bar span { flex: 1; min-width: 0; color: var(--warn); overflow-wrap: anywhere; }
+#copyView .bar button { flex: 0 0 auto; white-space: nowrap; }
+#copyText { flex: 1; min-height: 0; margin: 0; padding: 6px 8px; overflow-y: auto; overflow-x: hidden;
+  user-select: text; -webkit-user-select: text;
+  font-family: ui-monospace, "SF Mono", Menlo, "Noto Sans Mono CJK TC", monospace;
+  font-size: 13px; line-height: 1.35; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 #empty { position: absolute; inset: 0; background: var(--bg); z-index: 4; display: flex; flex-direction: column; gap: 12px;
   align-items: center; justify-content: center; color: var(--dim); }
