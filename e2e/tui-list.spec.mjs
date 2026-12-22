@@ -1039,6 +1039,10 @@ test('9. R7: short desktop layout supports 5-line compose send and usable voice 
   expect(readFileSync(logFile).equals(want)).toBe(true);
 
   // (b) Voice recording in short desktop layout: #voiceStatus is visible above bottom row and usable.
+  // Intercept /api/voice/transcribe so shared fake-agy event logs stay clean for v9.spec.mjs.
+  await page.route(/\/api\/voice\/transcribe(\?|$)/, async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"text":"short voice ok"}' });
+  });
   await expect(micBtn).toBeVisible();
   await micBtn.click();
   await expect(voiceStatus).toBeVisible();
@@ -1059,8 +1063,9 @@ test('9. R7: short desktop layout supports 5-line compose send and usable voice 
 
   await sleep(1800);
   await micBtn.click();
-  await expect(cin).toHaveValue('git status', { timeout: 15_000 });
+  await expect(cin).toHaveValue('short voice ok', { timeout: 15_000 });
   await expect(voiceStatus).toBeHidden({ timeout: 15_000 });
+  await page.unroute(/\/api\/voice\/transcribe(\?|$)/);
 
   expect(bad).toEqual([]);
   await ctx.close();
