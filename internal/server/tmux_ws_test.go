@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ type tmuxHarness struct {
 	hostClient *http.Client
 	sock       string
 	tmuxTmpDir string
+	shutdown   func() // stops the server and waits for it; runs at cleanup too
 }
 
 func cleanTmuxEnv(tmuxTmpDir string) []string {
@@ -93,7 +95,7 @@ func startTmuxTestServerWithIntervals(t *testing.T, password string, idleTimeout
 	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx) }()
-	t.Cleanup(func() {
+	shutdown := sync.OnceFunc(func() {
 		cancel()
 		select {
 		case err := <-done:
@@ -104,6 +106,7 @@ func startTmuxTestServerWithIntervals(t *testing.T, password string, idleTimeout
 			t.Errorf("Serve shutdown timed out")
 		}
 	})
+	t.Cleanup(shutdown)
 
 	addr := srv.Addrs()[0].(*net.TCPAddr)
 	targetAddr := addr.String()
@@ -143,6 +146,7 @@ func startTmuxTestServerWithIntervals(t *testing.T, password string, idleTimeout
 		hostClient: hostClient,
 		sock:       sock,
 		tmuxTmpDir: tmuxTmpDir,
+		shutdown:   shutdown,
 	}
 }
 

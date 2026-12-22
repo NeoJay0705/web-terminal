@@ -289,12 +289,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer close(ptyReadDone)
 		buf := make([]byte, 32*1024)
+		send := true
 		for {
 			n, rerr := ptmx.Read(buf)
-			if n > 0 {
-				if werr := conn.Write(ioCtx, websocket.MessageBinary, buf[:n]); werr != nil {
-					return
-				}
+			if n > 0 && send {
+				// After a failed write keep reading and discard: a tmux client
+				// blocked on its output might not read its input.
+				send = conn.Write(ioCtx, websocket.MessageBinary, buf[:n]) == nil
 			}
 			if rerr != nil {
 				return
@@ -381,6 +382,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		stopIdle()
 		_ = conn.CloseNow()
+		waitInputRead(ioCtx, cmd.Process.Pid, wsReadDone, procExited)
 		reapProc()
 		<-ptyReadDone
 		<-wsReadDone
