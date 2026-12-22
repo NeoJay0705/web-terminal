@@ -894,3 +894,50 @@ test('10. Compat: old server simulated by routes (list without id) uses GET for 
   await context.close();
   killSessionSafe(sess);
 });
+
+test('11. R2: Enter, Backspace, Tab, Ctrl+C, Ctrl+A and Shift+Enter close view and deliver exact byte once', async () => {
+  const sess = trackSession('t4-ctrlkeys');
+  const logFile = startScrollableRecorderSession(sess, tmpDir, 300);
+
+  const context = await fullBrowser.newContext({ viewport: { width: 1280, height: 800 } });
+  await context.addInitScript(CSP_HOOK);
+  const page = await context.newPage();
+  const bad = watch(page);
+
+  await loginAndAttach(page, sess);
+  await expect.poll(async () => (await rowsOf(page)).some((r) => r.includes('LINE-300'))).toBe(true);
+  const { x, y } = await termCenter(page);
+
+  const cases = [
+    ['Enter', 0x0d],
+    ['Backspace', 0x7f],
+    ['Tab', 0x09],
+    ['Control+c', 0x03],
+    ['Control+a', 0x01],
+    ['Shift+Enter', 0x0a],
+  ];
+
+  let offset = 0;
+  for (const [key, byte] of cases) {
+    await test.step(`key ${key} -> 0x${byte.toString(16).padStart(2, '0')}`, async () => {
+      await sleep(350);
+      await page.mouse.move(x, y);
+      await page.mouse.wheel(0, -120);
+      await expect(page.locator('#copyView')).toBeVisible();
+
+      await page.keyboard.press(key);
+      await expect(page.locator('#copyView')).toBeHidden();
+
+      await waitFileLength(logFile, offset + 1, 5000);
+      await sleep(120);
+      const got = readFileSync(logFile).subarray(offset);
+      expect(got.length, `${key} delivered exactly 1 byte (got ${got.toString('hex')})`).toBe(1);
+      expect(got[0], `${key} byte value`).toBe(byte);
+      offset += 1;
+    });
+  }
+
+  expect(bad).toEqual([]);
+  await context.close();
+  killSessionSafe(sess);
+});
