@@ -105,9 +105,13 @@ function setLoginError(msg) {
 let noticeTimer = null;
 function setNotice(msg) {
   clearTimeout(noticeTimer);
-  $('notice').textContent = msg || '';
-  $('notice').classList.toggle('hidden', !msg);
-  if (msg) noticeTimer = setTimeout(() => setNotice(''), 6000);
+  const text = msg || '';
+  for (const id of ['notice', 'drawerNotice']) {
+    const el = $(id);
+    el.textContent = text;
+    el.classList.toggle('hidden', !text);
+  }
+  if (text) noticeTimer = setTimeout(() => setNotice(''), 6000);
   scheduleFit();
 }
 
@@ -406,16 +410,23 @@ function onStatus(s) {
   scheduleFit();
 }
 
-function onCurrentRenamed(newName) {
+function onCurrentRenamed(newName, newId) {
   if (!newName || state.current === null) return;
   const oldName = state.current;
+  const oldId = state.currentId;
   state.current = newName;
   lsSet(LAST_KEY, newName);
+  if (newId !== undefined) {
+    state.currentId = newId || null;
+    if (state.currentId) lsSet(LAST_ID_KEY, state.currentId);
+    else lsDel(LAST_ID_KEY);
+  }
   setHeaderSession(newName);
-  const item = (state.currentId ? state.sessions.find((s) => s.id === state.currentId) : null)
+  const item = (oldId ? state.sessions.find((s) => s.id === oldId) : null)
     || state.sessions.find((s) => s.name === oldName);
   if (item) {
     item.name = newName;
+    if (newId !== undefined) item.id = newId || null;
     renderSessions();
   }
 }
@@ -429,7 +440,7 @@ const conn = new Connection({
   onAuthLost: () => showLogin(),
   onGone: (msg) => showListOrEmpty(msg),
   onScrollback: () => { if (state.current !== null) scrollView.openFromWheel(); },
-  onSession: (name) => onCurrentRenamed(name),
+  onSession: (name, id) => onCurrentRenamed(name, id),
 });
 
 function attach(name, id) {

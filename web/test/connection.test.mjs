@@ -457,3 +457,53 @@ test('Connection: reconnect falls back to name when id is absent (old server)', 
 
   conn.detach();
 });
+
+test('Connection: reconnect finding the same name with a new id reports both name and new id', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const { FakeWebSocket, instances } = makeFakeWSClass();
+  const updates = [];
+  let sessionList = [{ id: '$1-1000', name: 's3', windows: 1, others: 0 }];
+
+  const conn = new Connection({
+    WebSocket: FakeWebSocket,
+    location: { protocol: 'https:', host: 'box.tailnet.ts.net:8443' },
+    api: {
+      me: async () => ({ pq: '' }),
+      sessions: async () => sessionList,
+    },
+    getSize: () => ({ cols: 80, rows: 24 }),
+    onData: () => {},
+    onReset: () => {},
+    onStatus: () => {},
+    onAuthLost: () => { throw new Error('unexpected auth lost'); },
+    onGone: () => { throw new Error('unexpected gone'); },
+    onSession: (name, id) => updates.push({ name, id }),
+  });
+
+  conn.attach('s3', '$1-1000');
+  const ws1 = instances[0];
+  ws1.triggerOpen();
+
+  // WS session message only carries name -> id argument is undefined so caller keeps current id.
+  ws1.onmessage({ data: JSON.stringify({ t: 'session', name: 's3' }) });
+  assert.deepEqual(updates, [{ name: 's3', id: undefined }]);
+  assert.equal(conn.id, '$1-1000');
+
+  // Disconnect; session s3 is recreated in tmux with a new id.
+  ws1.triggerClose(1006);
+  sessionList = [{ id: '$2-2000', name: 's3', windows: 1, others: 0 }];
+
+  t.mock.timers.tick(backoffDelay(0));
+  await flushMicrotasks();
+
+  assert.equal(instances.length, 2);
+  assert.ok(instances[1].url.includes('session=s3'));
+  assert.equal(conn.name, 's3');
+  assert.equal(conn.id, '$2-2000');
+  assert.deepEqual(updates, [
+    { name: 's3', id: undefined },
+    { name: 's3', id: '$2-2000' },
+  ]);
+
+  conn.detach();
+});

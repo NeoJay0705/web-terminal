@@ -1071,3 +1071,142 @@ test('9. R7: short desktop layout supports 5-line compose send and usable voice 
   await ctx.close();
   cleanupTracked();
 });
+
+test('10. R5.2: reconnect after session recreated with same name and new id keeps history working and stays attached', async () => {
+  const sess = 't5-recreate';
+  track(sess);
+  tmux('new-session', '-d', '-s', sess, '--', 'bash', '--norc', '--noprofile');
+  tmux('send-keys', '-t', `=${sess}:`, 'echo BEFORE_RECREATE', 'Enter');
+  await expect.poll(() => tmux('capture-pane', '-p', '-t', `=${sess}:`)).toContain('BEFORE_RECREATE');
+
+  const ctx = await fullBrowser.newContext({ viewport: { width: 1280, height: 800 } });
+  await ctx.addInitScript(CSP_HOOK);
+  await ctx.addInitScript(WS_SPY_HOOK);
+  const page = await ctx.newPage();
+  const bad = watch(page, [/Failed to load resource: the server responded with a status of 503/]);
+
+  await loginAndAttach(page, sess);
+  await expect.poll(async () => (await rowsOf(page)).some((r) => r.includes('BEFORE_RECREATE'))).toBe(true);
+  const oldId = await page.evaluate(() => localStorage.getItem('wt.lastSessionId'));
+  expect(oldId).toMatch(/^\$\d+-\d+$/);
+
+  // Fail /api/me once during reconnect while killing and recreating the tmux session under the same name.
+  let meFails = 0;
+  let recreated = false;
+  await page.route('**/api/me', async (route) => {
+    if (meFails === 0) {
+      meFails++;
+      killSessionSafe(sess);
+      tmux('new-session', '-d', '-s', sess, '--', 'bash', '--norc', '--noprofile');
+      tmux('send-keys', '-t', `=${sess}:`, 'echo AFTER_RECREATE', 'Enter');
+      recreated = true;
+      await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"unavailable"}' });
+      return;
+    }
+    await route.continue();
+  });
+
+  const wsCountBefore = await page.evaluate(() => window.__wsList.length);
+  await page.evaluate(() => window.__lastWS.close());
+  await expect.poll(() => recreated).toBe(true);
+  await expect.poll(() => page.evaluate(() => window.__wsList.length)).toBeGreaterThan(wsCountBefore);
+  await expect(page.locator('#dot')).not.toHaveClass(/warn|err/);
+  await expect(page.locator('#banner')).toBeHidden();
+  await expect(page.locator('#sessName')).toHaveText(sess);
+  await expect.poll(async () => (await rowsOf(page)).some((r) => r.includes('AFTER_RECREATE'))).toBe(true);
+  await page.unroute('**/api/me');
+
+  // Press 「歷史」: must answer 200 with the new session id and keep the live session attached.
+  const histResP = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().includes(`/api/sessions/${sess}/history`));
+  await page.locator('#historyBtn').click();
+  const histRes = await histResP;
+  expect(histRes.status(), 'history response status').toBe(200);
+  await expect(page.locator('#copyView')).toBeVisible();
+  await expect(page.locator('#copyText')).toContainText('AFTER_RECREATE');
+  await expect(page.locator('#empty')).toBeHidden();
+  await expect(page.locator('#sessName')).toHaveText(sess);
+  await expect(page.locator('#dot')).not.toHaveClass(/warn|err/);
+
+  const newId = await page.evaluate(() => localStorage.getItem('wt.lastSessionId'));
+  expect(newId).toMatch(/^\$\d+-\d+$/);
+  expect(newId).not.toBe(oldId);
+  expect(histRes.url()).toContain(`id=${encodeURIComponent(newId)}`);
+
+  await page.locator('#copyDoneBtn').click();
+  expect(bad).toEqual([]);
+  await ctx.close();
+  cleanupTracked();
+});
+
+test('11. R5.1: notice raised while drawer is open on phone (390x844) is unobstructed (elementFromPoint) and clears after 6 s', async () => {
+  const s1 = 't5-ph-1';
+  const s2 = 't5-ph-2';
+  track(s1, s2);
+  tmux('new-session', '-d', '-s', s1);
+  tmux('new-session', '-d', '-s', s2);
+
+  const ctx = await fullBrowser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    deviceScaleFactor: 3,
+  });
+  await ctx.addInitScript(CSP_HOOK);
+  const page = await ctx.newPage();
+  const bad = watch(page, [/Failed to load resource: the server responded with a status of 500/]);
+  const cdp = await ctx.newCDPSession(page);
+
+  await page.route('**/api/sessions/order', async (route) => {
+    if (route.request().method() === 'PUT') {
+      await route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"internal error"}' });
+      return;
+    }
+    await route.continue();
+  });
+
+  await loginAndAttach(page, s1);
+  await openDrawer(page);
+  const before = await drawerNames(page);
+  const lastBox = await page.locator('#sessList .sess').last().boundingBox();
+  await touchDragRow(page, cdp, before[0], lastBox.y + lastBox.height + 10);
+
+  const wantMsg = '順序沒有儲存，請再試一次';
+  await expect(page.locator('#notice')).toHaveText(wantMsg);
+  await expect.poll(() => drawerNames(page)).toEqual(before);
+
+  // Verify the notice text is actually unobstructed on screen at its centre via elementFromPoint,
+  // located inside #drawer under its heading.
+  const hits = await page.evaluate((want) => {
+    const h2 = document.querySelector('#drawer h2').getBoundingClientRect();
+    const drawer = document.getElementById('drawer').getBoundingClientRect();
+    const candidates = [...document.querySelectorAll('#notice, #drawerNotice')]
+      .filter((el) => el.textContent === want && !el.classList.contains('hidden'));
+    return candidates.map((el) => {
+      const r = el.getBoundingClientRect();
+      const cx = Math.round(r.left + r.width / 2);
+      const cy = Math.round(r.top + r.height / 2);
+      const topEl = document.elementFromPoint(cx, cy);
+      return {
+        id: el.id,
+        hit: topEl === el || (topEl !== null && el.contains(topEl)),
+        topEl: topEl ? `${topEl.tagName.toLowerCase()}#${topEl.id}.${topEl.className}` : null,
+        insideDrawer: r.left >= drawer.left - 1 && r.right <= drawer.right + 1
+          && r.top >= h2.bottom - 1 && r.bottom <= drawer.bottom + 1,
+      };
+    });
+  }, wantMsg);
+  expect(hits.length, 'notice element present').toBeGreaterThan(0);
+  expect(
+    hits.some((h) => h.hit && h.insideDrawer),
+    `notice must be unobstructed inside #drawer under heading; got ${JSON.stringify(hits)}`,
+  ).toBe(true);
+
+  // Disappears after the 6-second timeout.
+  await expect(page.locator('#drawerNotice')).toBeHidden({ timeout: 9_000 });
+  await expect(page.locator('#notice')).toBeHidden();
+
+  await page.unroute('**/api/sessions/order');
+  expect(bad).toEqual([]);
+  await ctx.close();
+  cleanupTracked();
+});

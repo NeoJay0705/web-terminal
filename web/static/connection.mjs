@@ -54,7 +54,7 @@ const encoder = new TextEncoder();
 
 // opts: api, getSize() -> {cols, rows}, onData(Uint8Array), onReset(),
 //       onStatus('connecting'|'connected'|'retrying'|'failed'), onAuthLost(), onGone(msg),
-//       onScrollback(), onSession(name)
+//       onScrollback(), onSession(name, id)
 export class Connection {
   constructor(opts) {
     this.o = opts;
@@ -252,11 +252,11 @@ export class Connection {
         this.o.onGone('session 已結束');
         return;
       }
-      this.id = found.id || null;
-      if (found.name !== this.name) {
-        this.name = found.name;
-        if (this.o.onSession) this.o.onSession(found.name);
-      }
+      const nextId = found.id || null;
+      const changed = found.name !== this.name || nextId !== this.id;
+      this.name = found.name;
+      this.id = nextId;
+      if (changed && this.o.onSession) this.o.onSession(found.name, nextId);
     } catch (e) {
       if (run !== this.run) return;
       if (e && e.status === 401) {

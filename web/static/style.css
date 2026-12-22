@@ -98,6 +98,8 @@ header .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-ove
   border-right: 1px solid var(--line); z-index: 21; display: flex; flex-direction: column;
   padding-top: env(safe-area-inset-top); }
 #drawer h2 { font-size: 14px; margin: 0; padding: 12px; color: var(--dim); border-bottom: 1px solid var(--line); }
+#drawerNotice { background: var(--info-bg); color: var(--accent); text-align: center; font-size: 13px;
+  padding: 6px 10px; border-bottom: 1px solid var(--line); flex: 0 0 auto; }
 #sessList { position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .sess { display: flex; align-items: center; gap: 6px; padding: 10px 10px 10px 6px; border-bottom: 1px solid var(--line); cursor: pointer; }
 .sess.cur { background: var(--info-bg); }
