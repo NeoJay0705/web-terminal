@@ -598,6 +598,7 @@ test('3. R5.2: rename while program runs, reconnect after disconnect and while d
     await expect(pageA.locator('#sessName')).toHaveText(s2Disconn);
     await expect(pageA.locator('#dot')).not.toHaveClass(/warn|err/);
     await expect(pageA.locator('#banner')).toBeHidden();
+    expect(await pageA.locator('#notice').textContent(), 'no notice after a plain rename').toBe('');
     await pageA.unroute('**/api/me');
     const lastWsUrl = await pageA.evaluate(() => window.__lastWS.url);
     expect(lastWsUrl).toContain(`session=${encodeURIComponent(s2Disconn)}`);
@@ -768,6 +769,7 @@ test('6. Compat: old server (list without id) sends no PATCH or PUT and shows no
 
   const ctx = await fullBrowser.newContext({ viewport: { width: 1280, height: 800 } });
   await ctx.addInitScript(CSP_HOOK);
+  await ctx.addInitScript(WS_SPY_HOOK);
   const page = await ctx.newPage();
   const bad = watch(page);
 
@@ -787,6 +789,23 @@ test('6. Compat: old server (list without id) sends no PATCH or PUT and shows no
   });
 
   await loginAndAttach(page, s1);
+
+  // Reconnect to a new session of the same name: no notice without ids.
+  let releaseMe = null;
+  await page.route('**/api/me', async (route) => {
+    await new Promise((r) => { releaseMe = r; });
+    await route.continue();
+  });
+  await page.evaluate(() => window.__lastWS.close());
+  await expect.poll(() => Boolean(releaseMe)).toBe(true);
+  killSessionSafe(s1);
+  tmux('new-session', '-d', '-s', s1);
+  await page.unroute('**/api/me', { behavior: 'ignoreErrors' });
+  releaseMe();
+  await expect.poll(() => page.evaluate(() => window.__wsList.length)).toBe(2);
+  await expect(page.locator('#dot')).not.toHaveClass(/warn|err/);
+  expect(await page.locator('#notice').textContent()).toBe('');
+
   await openDrawer(page);
 
   // Attempt rename -> no PATCH, notice shown.
@@ -1110,6 +1129,9 @@ test('10. R5.2: reconnect after session recreated with same name and new id keep
   await page.evaluate(() => window.__lastWS.close());
   await expect.poll(() => recreated).toBe(true);
   await expect.poll(() => page.evaluate(() => window.__wsList.length)).toBeGreaterThan(wsCountBefore);
+  const replaced = '原本的 session 已結束，已連到同名的新 session';
+  await expect(page.locator('#notice')).toHaveText(replaced, { timeout: 3000 });
+  await expect(page.locator('#drawerNotice')).toHaveText(replaced);
   await expect(page.locator('#dot')).not.toHaveClass(/warn|err/);
   await expect(page.locator('#banner')).toBeHidden();
   await expect(page.locator('#sessName')).toHaveText(sess);
@@ -1206,6 +1228,101 @@ test('11. R5.1: notice raised while drawer is open on phone (390x844) is unobstr
   await expect(page.locator('#notice')).toBeHidden();
 
   await page.unroute('**/api/sessions/order');
+  expect(bad).toEqual([]);
+  await ctx.close();
+  cleanupTracked();
+});
+
+// A bash session whose screen says which one it is.
+async function startMarked(name, mark) {
+  tmux('new-session', '-d', '-s', name, '--', 'bash', '--norc', '--noprofile');
+  tmux('send-keys', '-t', `=${name}:`, `echo ${mark}`, 'Enter');
+  await expect.poll(() => paneText(name).split('\n')).toContain(mark);
+}
+
+const paneText = (name) => tmux('capture-pane', '-p', '-t', `=${name}:`);
+
+// Header, typing, history and stored values all belong to the original session.
+async function expectOnOriginal(page, { original, newcomer, id }) {
+  await expect(page.locator('#sessName')).toHaveText(original, { timeout: 5000 });
+  await expect(page.locator('#dot')).not.toHaveClass(/warn|err/);
+  await expect.poll(async () => (await rowsOf(page)).some((r) => r === 'MARK_ORIGINAL')).toBe(true);
+  await page.locator('#term').click();
+  await page.keyboard.type('echo TYPED_$((40+2))');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => paneText(original)).toContain('TYPED_42');
+  expect(paneText(newcomer)).not.toContain('TYPED_');
+
+  await page.locator('#historyBtn').click();
+  await expect(page.locator('#copyText')).toContainText('MARK_ORIGINAL');
+  expect(await page.locator('#copyText').textContent()).not.toContain('MARK_NEWCOMER');
+  await page.locator('#copyDoneBtn').click();
+
+  const stored = await page.evaluate(() => [localStorage.getItem('wt.lastSession'), localStorage.getItem('wt.lastSessionId')]);
+  expect(stored).toEqual([original, id]);
+  expect(await page.evaluate(() => window.__lastWS.url)).toContain(`&id=${encodeURIComponent(id)}`);
+  expect(await page.locator('#notice').textContent(), 'no notice after a plain rename').toBe('');
+}
+
+const idOf = (name) => tmux('display-message', '-p', '-t', `=${name}:`, '#{session_id}-#{session_created}').trim();
+
+test('12. M2: clicking a stale list entry attaches to its session, not to the one that took its name', async () => {
+  const [home, name, moved] = ['t5-id-home', 't5-id-name', 't5-id-moved'];
+  track(home, name, moved);
+  await startMarked(home, 'MARK_HOME');
+  await startMarked(name, 'MARK_ORIGINAL');
+  const id = idOf(name);
+
+  const ctx = await fullBrowser.newContext({ viewport: { width: 1280, height: 800 } });
+  await ctx.addInitScript(CSP_HOOK);
+  await ctx.addInitScript(WS_SPY_HOOK);
+  const page = await ctx.newPage();
+  const bad = watch(page);
+
+  await loginAndAttach(page, home);
+  await openDrawer(page);
+  tmux('rename-session', '-t', `=${name}`, moved);
+  await startMarked(name, 'MARK_NEWCOMER');
+  await page.locator('#sessList .sess', { hasText: name }).locator('.meta').click();
+
+  await expectOnOriginal(page, { original: moved, newcomer: name, id });
+
+  expect(bad).toEqual([]);
+  await ctx.close();
+  cleanupTracked();
+});
+
+test('13. M2: a reconnect with an outdated list stays on the original session', async () => {
+  const [name, moved] = ['t5-rc-name', 't5-rc-moved'];
+  track(name, moved);
+  await startMarked(name, 'MARK_ORIGINAL');
+  const id = idOf(name);
+
+  const ctx = await fullBrowser.newContext({ viewport: { width: 1280, height: 800 } });
+  await ctx.addInitScript(CSP_HOOK);
+  await ctx.addInitScript(WS_SPY_HOOK);
+  const page = await ctx.newPage();
+  const bad = watch(page);
+
+  await loginAndAttach(page, name);
+
+  // Rename after the reconnect has read the list and before it connects.
+  let swapped = false;
+  await page.route('**/api/sessions', async (route) => {
+    const response = await route.fetch();
+    if (!swapped) {
+      swapped = true;
+      tmux('rename-session', '-t', `=${name}`, moved);
+      await startMarked(name, 'MARK_NEWCOMER');
+    }
+    await route.fulfill({ response });
+  });
+  await page.evaluate(() => window.__lastWS.close());
+  await expect.poll(() => page.evaluate(() => window.__wsList.length)).toBe(2);
+  await page.unroute('**/api/sessions');
+
+  await expectOnOriginal(page, { original: moved, newcomer: name, id });
+
   expect(bad).toEqual([]);
   await ctx.close();
   cleanupTracked();

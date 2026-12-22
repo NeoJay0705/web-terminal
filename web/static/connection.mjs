@@ -148,7 +148,9 @@ export class Connection {
     const loc = this.o.location || location;
     const WS = this.o.WebSocket || WebSocket;
     const proto = loc.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${loc.host}/ws?session=${encodeURIComponent(this.name)}&cols=${cols}&rows=${rows}`;
+    // With an id the server ignores the name, which another session may have taken.
+    const id = this.id ? `&id=${encodeURIComponent(this.id)}` : '';
+    const url = `${proto}//${loc.host}/ws?session=${encodeURIComponent(this.name)}&cols=${cols}&rows=${rows}${id}`;
     let ws;
     try {
       ws = new WS(url);

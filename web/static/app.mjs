@@ -21,6 +21,7 @@ const LAST_ID_KEY = 'wt.lastSessionId';
 const FONT_KEY = 'wt.fontSize';
 const MSG_UNREACHABLE = '無法連線（網路中斷或安全檢查未通過）';
 const MSG_OLD_SERVER = '服務版本較舊，請重新整理網頁';
+const MSG_REPLACED = '原本的 session 已結束，已連到同名的新 session';
 const DRAG_EDGE_PX = 40;
 const DRAG_SCROLL_STEP = 8;
 
@@ -430,6 +431,8 @@ function onCurrentRenamed(newName, newId) {
     if (state.currentId) lsSet(LAST_ID_KEY, state.currentId);
     else lsDel(LAST_ID_KEY);
   }
+  // A reconnect that found the name under another id: the old session is gone.
+  if (oldId && newId && newId !== oldId) setNotice(MSG_REPLACED);
   setHeaderSession(newName);
   const item = (oldId ? state.sessions.find((s) => s.id === oldId) : null)
     || state.sessions.find((s) => s.name === oldName);

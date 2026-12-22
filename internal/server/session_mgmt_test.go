@@ -950,3 +950,84 @@ func TestNewEndpointsAuthOriginAndCSP(t *testing.T) {
 		t.Fatalf("session was mutated by rejected requests: %+v", list)
 	}
 }
+
+// With ?id= the id alone decides which session /ws attaches to.
+func TestWebSocket_AttachByID(t *testing.T) {
+	const pw = "correct-horse-battery"
+	// The default 10 s name check is too slow to satisfy the 3 s waits below.
+	h := startTmuxTestServer(t, pw, 0)
+	cookie := h.loginCookie(t, pw)
+
+	h.mustRunTmux(t, "-f", "/dev/null", "new-session", "-d", "-s", "orig")
+	id := h.listSessions(t, cookie)[0].ID
+	h.mustRunTmux(t, "rename-session", "-t", "=orig", "moved")
+	h.mustRunTmux(t, "new-session", "-d", "-s", "orig") // another session takes the old name
+
+	byID := func(id string) string { return "/ws?session=orig&id=" + url.QueryEscape(id) + "&cols=80&rows=24" }
+	pane := func(name string) string { return h.mustRunTmux(t, "capture-pane", "-p", "-t", "="+name+":") }
+
+	t.Run("RenamedSession", func(t *testing.T) {
+		conn, _, err := h.dialWS(t, byID(id), cookie, h.origin)
+		if err != nil {
+			t.Fatalf("dialWS: %v", err)
+		}
+		defer conn.CloseNow()
+		waitSessionRenameMsg(t, conn, "moved", 3*time.Second)
+		assertCanType(t, conn, "BYID")
+		if got := pane("moved"); !strings.Contains(got, "BYID-OK") {
+			t.Errorf("renamed session did not receive the input: %q", got)
+		}
+		if got := pane("orig"); strings.Contains(got, "BYID") {
+			t.Errorf("the session that took the old name received input: %q", got)
+		}
+	})
+
+	t.Run("WithoutIDByName", func(t *testing.T) {
+		for _, path := range []string{"/ws?session=orig", "/ws?session=orig&id="} {
+			conn, _, err := h.dialWS(t, path, cookie, h.origin)
+			if err != nil {
+				t.Fatalf("dialWS %s: %v", path, err)
+			}
+			wsSyncPing(t, conn) // fails on a session message
+			assertCanType(t, conn, "BYNAME")
+			if got := pane("orig"); !strings.Contains(got, "BYNAME-OK") {
+				t.Errorf("%s did not reach the session of that name: %q", path, got)
+			}
+			conn.CloseNow()
+		}
+	})
+
+	t.Run("UnknownIDNoFallback", func(t *testing.T) {
+		conn, resp, err := h.dialWS(t, byID("$999-1"), cookie, h.origin)
+		if err == nil {
+			conn.CloseNow()
+			t.Fatal("unknown id with an existing name was attached")
+		}
+		if resp == nil || resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("unknown id resp = %v (err=%v), want 404", resp, err)
+		}
+	})
+
+	t.Run("RefusedLikeBefore", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			cookie *http.Cookie
+			origin string
+			want   int
+		}{
+			{"no login", nil, h.origin, http.StatusUnauthorized},
+			{"foreign Origin", cookie, "https://evil.example.ts.net:8443", http.StatusForbidden},
+			{"no Origin", cookie, "", http.StatusForbidden},
+		} {
+			conn, resp, err := h.dialWS(t, byID(id), tc.cookie, tc.origin)
+			if err == nil {
+				conn.CloseNow()
+				t.Errorf("%s: upgrade succeeded", tc.name)
+				continue
+			}
+			if resp == nil || resp.StatusCode != tc.want {
+				t.Errorf("%s: resp = %v (err=%v), want %d", tc.name, resp, err, tc.want)
+			}
+		}
+	})
+}

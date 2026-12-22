@@ -15,6 +15,7 @@ import (
 	"github.com/creack/pty"
 
 	"web-terminal/internal/auth"
+	"web-terminal/internal/tmux"
 )
 
 const (
@@ -163,7 +164,21 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	sessionName := q.Get("session")
 
-	sess, ok, err := s.tmux.Find(sessionName)
+	var (
+		sess     tmux.Session
+		ok       bool
+		err      error
+		renameCh chan string
+	)
+	if id := q.Get("id"); id != "" {
+		// The id alone decides: another session may have taken the name. Subscribe
+		// before the lookup so that a rename in between is not lost.
+		renameCh = s.registerRename(id)
+		defer s.unregisterRename(id, renameCh)
+		sess, ok, err = s.tmux.FindByID(id)
+	} else {
+		sess, ok, err = s.tmux.Find(sessionName)
+	}
 	if err != nil {
 		s.logf("ws check session %q: %v", sessionName, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -198,8 +213,27 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.incAttach(sessionID, tokenHash)
 	defer s.decAttach(sessionID, tokenHash)
 
-	renameCh := s.registerRename(sessionID)
-	defer s.unregisterRename(sessionID, renameCh)
+	if renameCh == nil {
+		renameCh = s.registerRename(sessionID)
+		defer s.unregisterRename(sessionID, renameCh)
+	}
+
+	ioCtx := s.baseCtx
+	sendSessionName := func(name string) error {
+		payload, err := json.Marshal(struct {
+			Type string `json:"t"`
+			Name string `json:"name"`
+		}{Type: "session", Name: name})
+		if err != nil {
+			return err
+		}
+		return conn.Write(ioCtx, websocket.MessageText, payload)
+	}
+	// Found by id under another name: tell the page at once. A failed write also
+	// fails the read loop below, which ends the connection.
+	if currentName != sessionName {
+		_ = sendSessionName(currentName)
+	}
 
 	cmd := s.tmux.AttachCmd(tmuxID)
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
@@ -249,8 +283,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 		})
 	}
-
-	ioCtx := s.baseCtx
 
 	// PTY -> WebSocket binary frames (blocking writes provide natural backpressure).
 	ptyReadDone := make(chan struct{})
@@ -360,17 +392,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	authTicker := time.NewTicker(authCheckInterval)
 	defer authTicker.Stop()
-
-	sendSessionName := func(name string) error {
-		payload, err := json.Marshal(struct {
-			Type string `json:"t"`
-			Name string `json:"name"`
-		}{Type: "session", Name: name})
-		if err != nil {
-			return err
-		}
-		return conn.Write(ioCtx, websocket.MessageText, payload)
-	}
 
 	for {
 		select {

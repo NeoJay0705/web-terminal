@@ -88,6 +88,16 @@ function makeConn(FakeWebSocket) {
   return { conn, statuses };
 }
 
+test('openSocket: adds the url-encoded id to /ws only when it is known', () => {
+  const { FakeWebSocket, instances } = makeFakeWSClass();
+  const { conn } = makeConn(FakeWebSocket);
+  const base = 'wss://box.tailnet.ts.net:8443/ws?session=work&cols=80&rows=24';
+  conn.attach('work');
+  conn.attach('work', '$3-1797920694');
+  conn.detach();
+  assert.deepEqual(instances.map((ws) => ws.url), [base, `${base}&id=%243-1797920694`]);
+});
+
 // ---- chunkBytes -------------------------------------------------------------
 
 test('chunkBytes: exact sizes and empty input', () => {
