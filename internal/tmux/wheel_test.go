@@ -17,14 +17,14 @@ func TestParsePaneWheelState(t *testing.T) {
 	}{
 		{
 			name:   "valid_enabled",
-			in:     "1 1 0 80 23\n",
-			want:   paneWheelState{mouseAny: 1, mouseSGR: 1, inMode: 0, width: 80, height: 23},
+			in:     "1 1 0 80 23 1 0\n",
+			want:   paneWheelState{mouseAny: 1, mouseSGR: 1, inMode: 0, width: 80, height: 23, alternateOn: 1, historySize: 0},
 			wantOK: true,
 		},
 		{
 			name:   "valid_with_extra_whitespace",
-			in:     "  1   0   1  120  40 \r\n",
-			want:   paneWheelState{mouseAny: 1, mouseSGR: 0, inMode: 1, width: 120, height: 40},
+			in:     "  1   0   1  120  40   0   81 \r\n",
+			want:   paneWheelState{mouseAny: 1, mouseSGR: 0, inMode: 1, width: 120, height: 40, alternateOn: 0, historySize: 81},
 			wantOK: true,
 		},
 		{
@@ -34,17 +34,17 @@ func TestParsePaneWheelState(t *testing.T) {
 		},
 		{
 			name:   "too_few_fields",
-			in:     "1 1 0 80\n",
-			wantOK: false,
-		},
-		{
-			name:   "too_many_fields",
 			in:     "1 1 0 80 23 0\n",
 			wantOK: false,
 		},
 		{
+			name:   "too_many_fields",
+			in:     "1 1 0 80 23 0 10 99\n",
+			wantOK: false,
+		},
+		{
 			name:   "non_integer",
-			in:     "1 1 x 80 23\n",
+			in:     "1 1 x 80 23 0 10\n",
 			wantOK: false,
 		},
 	}
@@ -126,15 +126,15 @@ func TestBuildWheelSendKeysArgs(t *testing.T) {
 }
 
 func TestWheelGuardNoOp(t *testing.T) {
-	// Guarded no-op calls must return nil without invoking tmux.
+	// Guarded no-op calls must return (false, nil) without invoking tmux.
 	c := &Client{Socket: "wt-test-unused-guard"}
-	if err := c.Wheel("", true, 1); err != nil {
-		t.Fatalf("Wheel empty name err = %v, want nil", err)
+	if sb, err := c.Wheel("", true, 1); sb || err != nil {
+		t.Fatalf("Wheel empty name = (%v, %v), want (false, nil)", sb, err)
 	}
-	if err := c.Wheel("s", true, 0); err != nil {
-		t.Fatalf("Wheel n=0 err = %v, want nil", err)
+	if sb, err := c.Wheel("s", true, 0); sb || err != nil {
+		t.Fatalf("Wheel n=0 = (%v, %v), want (false, nil)", sb, err)
 	}
-	if err := c.Wheel("s", false, -3); err != nil {
-		t.Fatalf("Wheel n=-3 err = %v, want nil", err)
+	if sb, err := c.Wheel("s", false, -3); sb || err != nil {
+		t.Fatalf("Wheel n=-3 = (%v, %v), want (false, nil)", sb, err)
 	}
 }

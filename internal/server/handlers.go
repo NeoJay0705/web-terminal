@@ -243,3 +243,44 @@ func (s *Server) handleSessionHistory(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, hist)
 }
+
+func (s *Server) handlePostSessionHistory(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	id := r.URL.Query().Get("id")
+
+	var (
+		sess tmux.Session
+		ok   bool
+		err  error
+	)
+	if id != "" {
+		sess, ok, err = s.tmux.FindByID(id)
+	} else {
+		sess, ok, err = s.tmux.Find(name)
+	}
+	if err != nil {
+		s.logf("post history (%q, %q) error: %v", name, id, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	hist, err := s.tmux.FullHistory(r.Context(), sess.TmuxID)
+	if err != nil {
+		if errors.Is(err, tmux.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		s.logf("post history (%q, %q) error: %v", name, id, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, hist)
+}

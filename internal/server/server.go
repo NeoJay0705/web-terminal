@@ -165,6 +165,7 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	mux.Handle("PATCH /api/sessions/{name}", s.requireAuth(http.HandlerFunc(s.handleRenameSession)))
 	mux.Handle("DELETE /api/sessions/{name}", s.requireAuth(http.HandlerFunc(s.handleDeleteSession)))
 	mux.Handle("GET /api/sessions/{name}/history", s.requireAuth(http.HandlerFunc(s.handleSessionHistory)))
+	mux.Handle("POST /api/sessions/{name}/history", s.requireAuth(http.HandlerFunc(s.handlePostSessionHistory)))
 	if s.voice != nil {
 		mux.Handle("POST "+voiceTranscribePath, s.requireAuth(http.HandlerFunc(s.handleVoiceTranscribe)))
 	}

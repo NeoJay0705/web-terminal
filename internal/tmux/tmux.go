@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -51,6 +52,10 @@ type Session struct {
 // (Socket == "") or a named socket via -L Socket.
 type Client struct {
 	Socket string
+
+	histMu        sync.Mutex
+	histTimerSec  int           // 0 uses defaultTallTimerSec (10 s)
+	histReadLimit time.Duration // 0 uses defaultTallReadLimit (2.5 s)
 }
 
 // baseArgs returns the global tmux flags preceding the subcommand.
@@ -90,10 +95,14 @@ func cleanEnv(extra ...string) []string {
 }
 
 func (c *Client) run(sub ...string) (string, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	return c.runCtx(context.Background(), sub...)
+}
+
+func (c *Client) runCtx(ctx context.Context, sub ...string) (string, string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, cmdTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "tmux", c.baseArgs(sub...)...)
+	cmd := exec.CommandContext(runCtx, "tmux", c.baseArgs(sub...)...)
 	cmd.Env = cleanEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -397,19 +406,21 @@ func (c *Client) AttachCmd(tmuxID string) *exec.Cmd {
 }
 
 type paneWheelState struct {
-	mouseAny int
-	mouseSGR int
-	inMode   int
-	width    int
-	height   int
+	mouseAny    int
+	mouseSGR    int
+	inMode      int
+	width       int
+	height      int
+	alternateOn int
+	historySize int
 }
 
 func parsePaneWheelState(out string) (paneWheelState, bool) {
 	fields := strings.Fields(out)
-	if len(fields) != 5 {
+	if len(fields) != 7 {
 		return paneWheelState{}, false
 	}
-	var vals [5]int
+	var vals [7]int
 	for i, f := range fields {
 		v, err := strconv.Atoi(f)
 		if err != nil {
@@ -418,11 +429,13 @@ func parsePaneWheelState(out string) (paneWheelState, bool) {
 		vals[i] = v
 	}
 	return paneWheelState{
-		mouseAny: vals[0],
-		mouseSGR: vals[1],
-		inMode:   vals[2],
-		width:    vals[3],
-		height:   vals[4],
+		mouseAny:    vals[0],
+		mouseSGR:    vals[1],
+		inMode:      vals[2],
+		width:       vals[3],
+		height:      vals[4],
+		alternateOn: vals[5],
+		historySize: vals[6],
 	}, true
 }
 
@@ -446,29 +459,38 @@ func buildWheelSendKeysArgs(tmuxID string, up bool, n, width, height int) []stri
 	return args
 }
 
-// Wheel sends n SGR mouse-wheel events (up or down) to the active pane of the
-// session identified by tmuxID (for example "$3"), only when the pane's
-// program has enabled mouse reporting with SGR encoding and the pane is not in
-// a tmux mode (such as copy-mode).
-func (c *Client) Wheel(tmuxID string, up bool, n int) error {
+// Wheel handles a wheel gesture on the active pane of the session identified
+// by tmuxID (for example "$3"). When SGR mouse reporting is active and the
+// pane is not in a tmux mode, it forwards n SGR mouse-wheel events and returns
+// scrollback=false. When no mouse reporting is active, the pane is not in
+// alternate screen or a tmux mode, the direction is up, and scrollback history
+// exists, it sends nothing to the program and returns scrollback=true. In all
+// other states it does nothing and returns scrollback=false.
+func (c *Client) Wheel(tmuxID string, up bool, n int) (bool, error) {
 	if tmuxID == "" || n <= 0 {
-		return nil
+		return false, nil
 	}
 	stdout, stderr, err := c.run(
 		"display-message", "-p", "-t", tmuxID+":",
-		"#{mouse_any_flag} #{mouse_sgr_flag} #{pane_in_mode} #{pane_width} #{pane_height}",
+		"#{mouse_any_flag} #{mouse_sgr_flag} #{pane_in_mode} #{pane_width} #{pane_height} #{alternate_on} #{history_size}",
 	)
 	if err != nil {
-		return fmt.Errorf("tmux display-message: %w: %s", err, strings.TrimSpace(stderr))
+		return false, fmt.Errorf("tmux display-message: %w: %s", err, strings.TrimSpace(stderr))
 	}
 	st, ok := parsePaneWheelState(stdout)
-	if !ok || st.mouseAny != 1 || st.mouseSGR != 1 || st.inMode != 0 || st.width <= 0 || st.height <= 0 {
-		return nil
+	if !ok {
+		return false, nil
 	}
-	args := buildWheelSendKeysArgs(tmuxID, up, n, st.width, st.height)
-	_, stderr, err = c.run(args...)
-	if err != nil {
-		return fmt.Errorf("tmux send-keys: %w: %s", err, strings.TrimSpace(stderr))
+	if st.mouseAny == 1 && st.mouseSGR == 1 && st.inMode == 0 && st.width > 0 && st.height > 0 {
+		args := buildWheelSendKeysArgs(tmuxID, up, n, st.width, st.height)
+		_, stderr, err = c.run(args...)
+		if err != nil {
+			return false, fmt.Errorf("tmux send-keys: %w: %s", err, strings.TrimSpace(stderr))
+		}
+		return false, nil
 	}
-	return nil
+	if st.mouseAny == 0 && st.alternateOn == 0 && st.inMode == 0 && up && st.historySize > 0 {
+		return true, nil
+	}
+	return false, nil
 }

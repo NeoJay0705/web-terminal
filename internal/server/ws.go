@@ -333,7 +333,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 					}
 				case "wheel":
 					if up, n, ok := parseWheel(ctrl.Dir, ctrl.N); ok {
-						_ = s.tmux.Wheel(tmuxID, up, n)
+						if scrollback, err := s.tmux.Wheel(tmuxID, up, n); err == nil && scrollback {
+							if werr := conn.Write(ioCtx, websocket.MessageText, []byte(`{"t":"scrollback"}`)); werr != nil {
+								return
+							}
+						}
 					}
 				default:
 					// ignore unknown control
