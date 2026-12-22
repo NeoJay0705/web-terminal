@@ -372,7 +372,7 @@ let agyWorkDir = null;
 let scriptsDir = null;
 let filesDir = null;
 
-const userLoginPath = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+let userLoginPath = null; // the only use of the user's real home (HOME is private here)
 let userLoginBefore = null;
 let cleanedUp = false;
 
@@ -538,6 +538,7 @@ test.describe('Real TUI checks (Pi, agy, bash)', () => {
 
       const agyCliDir = path.join(agyHomeDir, '.gemini', 'antigravity-cli');
       mkdirSync(agyCliDir, { recursive: true, mode: 0o700 });
+      userLoginPath = path.join(process.env.WT_E2E_REAL_HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
       if (existsSync(userLoginPath)) {
         // Record only size and mtime; never read the login file.
         userLoginBefore = statSync(userLoginPath);

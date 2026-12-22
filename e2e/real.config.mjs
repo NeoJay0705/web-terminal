@@ -3,7 +3,7 @@ import { defineConfig } from '@playwright/test';
 // Repeatable browser tests against real Pi and agy (not matched by default playwright.config.mjs).
 export default defineConfig({
   testDir: '.',
-  testMatch: 'real-tui.check.mjs',
+  testMatch: ['isolation.spec.mjs', 'real-tui.check.mjs'],
   globalSetup: './global-setup.mjs',
   workers: 1,
   fullyParallel: false,

@@ -1,10 +1,11 @@
 // Starts the REAL web-terminal binary with full isolation (design 5.1):
 //   - unique tmux socket name + private TMUX_TMPDIR (the user's tmux is never touched)
 //   - private XDG_CONFIG_HOME with a runtime-generated password
+//   - private HOME, so no spec, server or shell can write into the user's home
 // and tears everything down afterwards (returned function).
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync, openSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, openSync, readFileSync, existsSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -94,6 +95,23 @@ function fakeMicGappedWav() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// The one place that isolates the browser and real-program tests from the user's
+// home: changes process.env of this process, which the test workers, the servers
+// and tmux inherit. What the run still needs from the real home is resolved first.
+function isolateHome(home) {
+  const realHome = os.homedir();
+  const goEnv = execFileSync('go', ['env', '-json', 'GOCACHE', 'GOMODCACHE', 'GOPATH', 'GOENV'], { encoding: 'utf8' });
+  Object.assign(process.env, JSON.parse(goEnv));
+  process.env.PLAYWRIGHT_BROWSERS_PATH ||= path.join(
+    process.env.XDG_CACHE_HOME || path.join(realHome, '.cache'), 'ms-playwright');
+  process.env.WT_E2E_REAL_HOME = realHome; // only for the agy login file (real-tui.check.mjs)
+
+  mkdirSync(home, { mode: 0o700 });
+  // Unset, these default to places below the private HOME.
+  for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']) delete process.env[k];
+  Object.assign(process.env, { HOME: home, HISTFILE: '/dev/null', LESSHISTFILE: '-', WT_E2E_HOME: home });
+}
+
 export default async function globalSetup() {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'wt-e2e-'));
   const tmuxTmp = path.join(tmp, 'tmux');
@@ -101,6 +119,9 @@ export default async function globalSetup() {
   const tmuxSocket = `wt-e2e-${randomBytes(6).toString('hex')}`;
   const password = randomBytes(12).toString('base64url'); // 16 chars
   let server = null;
+
+  // Before anything copies process.env or starts a process.
+  isolateHome(path.join(tmp, 'home'));
 
   const cleanTmuxEnv = { ...process.env, TMUX_TMPDIR: tmuxTmp };
   delete cleanTmuxEnv.TMUX;
@@ -114,7 +135,8 @@ export default async function globalSetup() {
     }
     // Only ever our own test socket (-L) and private TMUX_TMPDIR.
     spawnSync('tmux', ['-L', tmuxSocket, 'kill-server'], { env: cleanTmuxEnv, stdio: 'ignore' });
-    rmSync(tmp, { recursive: true, force: true });
+    // Retries: a process that was just killed may still be writing into the private HOME.
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   };
 
   try {
@@ -153,6 +175,7 @@ export default async function globalSetup() {
       stdio: ['ignore', logFd, logFd],
     });
     writeFileSync(path.join(tmp, 'server.pid'), String(server.pid));
+    process.env.WT_E2E_SERVER_PID = String(server.pid);
 
     let up = false;
     for (let i = 0; i < 100 && !up; i++) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -15,11 +16,50 @@ import (
 	"time"
 )
 
+// testHome is the private HOME of this test binary. Whatever a test starts
+// (shells, the fake agy) inherits it, so nothing can write into the user's home.
+var testHome string
+
 func TestMain(m *testing.M) {
 	if os.Getenv("WT_FAKE_AGY") == "1" {
 		os.Exit(fakeAgy(os.Args[1:]))
 	}
-	os.Exit(m.Run())
+	os.Exit(runIsolated(m))
+}
+
+func runIsolated(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "wt-home-*")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer os.RemoveAll(dir)
+	for k, v := range map[string]string{"HOME": dir, "HISTFILE": "/dev/null", "LESSHISTFILE": "-"} {
+		if err := os.Setenv(k, v); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
+	// Unset, these default to places below the private HOME.
+	for _, k := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"} {
+		if err := os.Unsetenv(k); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
+	testHome = dir
+	return m.Run()
+}
+
+// A shell started by a test must not see the user's home.
+func TestChildShellHomeIsPrivate(t *testing.T) {
+	got, err := exec.Command("sh", "-c", `printf '%s\n' "$HOME" "$HISTFILE" "$LESSHISTFILE"`).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := testHome + "\n/dev/null\n-\n"; testHome == "" || string(got) != want {
+		t.Fatalf("shell HOME, HISTFILE, LESSHISTFILE = %q, want %q (private HOME from TestMain)", got, want)
+	}
 }
 
 type fakeEnv struct {
