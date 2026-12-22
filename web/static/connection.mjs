@@ -2,7 +2,48 @@
 
 export const PING_INTERVAL_MS = 10000;
 export const PONG_TIMEOUT_MS = 5000;
+export const LONG_PONG_TIMEOUT_MS = 30000;
+export const LONG_SEND_BYTES = 4096;
+export const CHUNK_SIZE = 32768;
 export const CONNECT_TIMEOUT_MS = 10000;
+
+const ESC_GUARD = 16;
+
+// Split bytes into chunks <= size without cutting inside a UTF-8 character or
+// leaving an ESC byte within the last 16 bytes of a cut chunk. Always makes
+// progress even when input contains no valid cut point.
+export function chunkBytes(bytes, size = CHUNK_SIZE) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const step = Math.max(1, Math.floor(size) || CHUNK_SIZE);
+  if (data.length === 0) return [];
+  if (data.length <= step) return [data];
+  const parts = [];
+  let offset = 0;
+  while (offset < data.length) {
+    if (data.length - offset <= step) {
+      parts.push(data.subarray(offset));
+      break;
+    }
+    let end = offset + step;
+    // Back up past UTF-8 continuation bytes (10xxxxxx) so multi-byte characters stay intact.
+    let utfEnd = end;
+    while (utfEnd > offset && (data[utfEnd] & 0xc0) === 0x80) {
+      utfEnd--;
+    }
+    if (utfEnd > offset) end = utfEnd;
+    // Keep escape sequences (such as ESC[201~) out of the trailing 16 bytes of a chunk.
+    const escFloor = Math.max(offset + 1, end - ESC_GUARD);
+    for (let i = end - 1; i >= escFloor; i--) {
+      if (data[i] === 0x1b) {
+        end = i;
+        break;
+      }
+    }
+    parts.push(data.subarray(offset, end));
+    offset = end;
+  }
+  return parts;
+}
 
 // 1, 2, 4, 8, 15, 15 ... seconds
 export function backoffDelay(attempt) {
@@ -25,6 +66,8 @@ export class Connection {
     this.connectTimer = null;
     this.hb = null;
     this.pongTimer = null;
+    this.pongIsLong = false;
+    this.pendingPings = 0;
     this.run = 0;
   }
 
@@ -53,11 +96,19 @@ export class Connection {
   }
 
   send(data) {
-    if (this.isOpen) this.ws.send(encoder.encode(data));
+    if (!this.isOpen) return;
+    this.sendBytes(encoder.encode(data));
   }
 
   sendBytes(bytes) {
-    if (this.isOpen) this.ws.send(bytes);
+    if (!this.isOpen) return;
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (data.length === 0) return;
+    const longSend = data.length > LONG_SEND_BYTES;
+    for (const part of chunkBytes(data)) {
+      this.ws.send(part);
+      if (longSend) this.sendPing(LONG_PONG_TIMEOUT_MS);
+    }
   }
 
   sendResize(cols, rows) {
@@ -128,7 +179,7 @@ export class Connection {
         } catch {
           return;
         }
-        if (msg && msg.t === 'pong') this.clearPong();
+        if (msg && msg.t === 'pong') this.onPong();
       } else {
         this.o.onData(new Uint8Array(ev.data));
       }
@@ -211,27 +262,52 @@ export class Connection {
   stopHeartbeat() {
     clearInterval(this.hb);
     this.hb = null;
+    this.pendingPings = 0;
     this.clearPong();
   }
 
   clearPong() {
     clearTimeout(this.pongTimer);
     this.pongTimer = null;
+    this.pongIsLong = false;
   }
 
-  ping() {
+  armPong(ms) {
+    clearTimeout(this.pongTimer);
+    this.pongIsLong = ms === LONG_PONG_TIMEOUT_MS;
+    this.pongTimer = setTimeout(() => {
+      this.pongTimer = null;
+      this.pongIsLong = false;
+      this.dead();
+    }, ms);
+  }
+
+  onPong() {
+    if (this.pendingPings > 0) this.pendingPings--;
+    if (this.pendingPings === 0) {
+      this.clearPong();
+    } else {
+      this.armPong(LONG_PONG_TIMEOUT_MS);
+    }
+  }
+
+  sendPing(timeoutMs) {
     if (!this.isOpen) return;
     try {
       this.ws.send('{"t":"ping"}');
     } catch {
       /* the pong timeout handles it */
     }
-    if (!this.pongTimer) {
-      this.pongTimer = setTimeout(() => {
-        this.pongTimer = null;
-        this.dead();
-      }, PONG_TIMEOUT_MS);
+    this.pendingPings++;
+    if (timeoutMs === LONG_PONG_TIMEOUT_MS) {
+      if (!this.pongTimer || !this.pongIsLong) this.armPong(LONG_PONG_TIMEOUT_MS);
+    } else if (!this.pongTimer) {
+      this.armPong(PONG_TIMEOUT_MS);
     }
+  }
+
+  ping() {
+    this.sendPing(PONG_TIMEOUT_MS);
   }
 
   // No pong in time: close and reconnect.

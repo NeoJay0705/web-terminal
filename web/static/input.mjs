@@ -54,6 +54,26 @@ export function shiftEnterHandler(e, send) {
   return false;
 }
 
+// ---- Cmd+ArrowLeft/Right (R1) -----------------------------------------------
+
+// xterm custom key handler body: Cmd (metaKey) only + ArrowLeft/ArrowRight
+// sends Home (\x1b[H) / End (\x1b[F) once on keydown and hides keydown/keypress/keyup
+// from xterm. Every other combination returns true.
+export function lineEdgeHandler(e, send) {
+  if (
+    (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')
+    || !e.metaKey || e.ctrlKey || e.altKey || e.shiftKey
+    || e.isComposing || e.keyCode === 229
+  ) {
+    return true;
+  }
+  if (e.type === 'keydown') {
+    e.preventDefault();
+    send(e.key === 'ArrowLeft' ? '\x1b[H' : '\x1b[F');
+  }
+  return false;
+}
+
 // ---- live scrolling (C6) -----------------------------------------------------
 
 export const WHEEL_MAX_N = 10;

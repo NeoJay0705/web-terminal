@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  KEY_ORDER, keySequence, submitCompose, isShiftEnter, shiftEnterHandler,
+  KEY_ORDER, keySequence, submitCompose, isShiftEnter, shiftEnterHandler, lineEdgeHandler,
   ScrollAccumulator, TouchScroller, feedWheel,
   WHEEL_MAX_N, WHEEL_INTERVAL_MS, TAP_THRESHOLD_PX,
 } from '../static/input.mjs';
@@ -108,6 +108,66 @@ test('Shift+Enter handler: other events return true and send nothing', () => {
   for (const e of [ev({ shiftKey: false }), ev({ key: 'a' }), ev({ ctrlKey: true }), ev({ isComposing: true }),
     ev({ keyCode: 229 }), ev({ shiftKey: false, type: 'keyup' })]) {
     assert.equal(shiftEnterHandler(e, send), true);
+    assert.equal(e.prevented, undefined);
+  }
+  assert.deepEqual(sent, []);
+});
+
+// ---- Cmd+ArrowLeft/Right (R1) -----------------------------------------------
+
+const edgeEv = (o = {}) => ({
+  type: 'keydown', key: 'ArrowLeft', keyCode: 37, shiftKey: false, ctrlKey: false, altKey: false,
+  metaKey: true, isComposing: false, preventDefault() { this.prevented = (this.prevented || 0) + 1; }, ...o,
+});
+
+test('lineEdgeHandler: Cmd+ArrowLeft and Cmd+ArrowRight send Home/End on keydown only and hide all event types', () => {
+  for (const [key, seq] of [['ArrowLeft', '\x1b[H'], ['ArrowRight', '\x1b[F']]) {
+    const sent = [];
+    const send = (d) => sent.push(d);
+    const down = edgeEv({ type: 'keydown', key });
+    const press = edgeEv({ type: 'keypress', key });
+    const up = edgeEv({ type: 'keyup', key });
+
+    assert.equal(lineEdgeHandler(down, send), false);
+    assert.equal(down.prevented, 1);
+    assert.equal(lineEdgeHandler(press, send), false);
+    assert.equal(press.prevented, undefined);
+    assert.equal(lineEdgeHandler(up, send), false);
+    assert.equal(up.prevented, undefined);
+    assert.deepEqual(sent, [seq]);
+  }
+});
+
+test('lineEdgeHandler: every other modifier combination and plain arrows return true and send nothing', () => {
+  const sent = [];
+  const send = (d) => sent.push(d);
+  const bools = [false, true];
+  for (const key of ['ArrowLeft', 'ArrowRight']) {
+    for (const metaKey of bools) {
+      for (const ctrlKey of bools) {
+        for (const altKey of bools) {
+          for (const shiftKey of bools) {
+            if (metaKey && !ctrlKey && !altKey && !shiftKey) continue;
+            for (const type of ['keydown', 'keypress', 'keyup']) {
+              const e = edgeEv({ type, key, metaKey, ctrlKey, altKey, shiftKey });
+              assert.equal(lineEdgeHandler(e, send), true, `expected true for ${type} ${key} m=${metaKey} c=${ctrlKey} a=${altKey} s=${shiftKey}`);
+              assert.equal(e.prevented, undefined);
+            }
+          }
+        }
+      }
+    }
+  }
+  for (const e of [
+    edgeEv({ key: 'ArrowUp' }),
+    edgeEv({ key: 'ArrowDown' }),
+    edgeEv({ key: 'Home' }),
+    edgeEv({ key: 'End' }),
+    edgeEv({ key: 'a' }),
+    edgeEv({ isComposing: true }),
+    edgeEv({ keyCode: 229 }),
+  ]) {
+    assert.equal(lineEdgeHandler(e, send), true);
     assert.equal(e.prevented, undefined);
   }
   assert.deepEqual(sent, []);

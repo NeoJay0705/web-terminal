@@ -4,8 +4,9 @@ import { Unicode11Addon } from './vendor/addon-unicode11.mjs';
 import { api, isAuthError, postAudio } from './api.mjs';
 import { Connection, backoffDelay } from './connection.mjs';
 import {
-  ScrollAccumulator, TouchScroller, feedWheel, keySequence, shiftEnterHandler, submitCompose,
+  ScrollAccumulator, TouchScroller, feedWheel, keySequence, lineEdgeHandler, shiftEnterHandler, submitCompose,
 } from './input.mjs';
+import { Copier, parseOsc52 } from './clipboard.mjs';
 import { applyTheme, loadTheme, nextTheme, saveTheme, termTheme } from './theme.mjs';
 import {
   VoiceController, appendText, createBrowserRecorder, voiceSupported, voiceTranscribeUrl,
@@ -58,6 +59,7 @@ function showView(id) {
 function showLogin(msg) {
   clearTimeout(state.bootTimer);
   voice.reset();
+  copier.dismiss();
   $('micBtn').hidden = true;
   conn.detach();
   wheelAcc.reset();
@@ -134,8 +136,15 @@ function ensureTerm() {
   term.loadAddon(new Unicode11Addon());
   term.unicode.activeVersion = '11';
   term.open($('term'));
-  // Shift+Enter -> \n once (keydown only); the whole keydown/keypress/keyup combo is hidden from xterm.
-  term.attachCustomKeyEventHandler((e) => shiftEnterHandler(e, (d) => conn.send(d)));
+  // Shift+Enter -> \n and Cmd+Left/Right -> Home/End once on keydown; hide all three key events from xterm.
+  term.attachCustomKeyEventHandler((e) =>
+    shiftEnterHandler(e, (d) => conn.send(d)) && lineEdgeHandler(e, (d) => conn.send(d)));
+  // OSC 52: write-only (read requests "?" are ignored and never answered).
+  term.parser.registerOscHandler(52, (data) => {
+    const text = parseOsc52(data);
+    if (text !== null) copier.fromProgram(text);
+    return true;
+  });
   // xterm never handles the wheel itself; it is forwarded to the program (server decides if it applies).
   term.attachCustomWheelEventHandler((e) => {
     feedWheel(wheelAcc, e, cellHeight(), term.rows);
@@ -523,7 +532,21 @@ function setupCompose() {
   const grow = () => { cin.style.height = '38px'; cin.style.height = Math.min(cin.scrollHeight, 120) + 'px'; };
   const submit = () => {
     // Enter in the textarea is a plain newline; only the 送出 button gets here.
-    submitCompose(cin.value, (d) => conn.send(d), (t) => state.term && state.term.paste(t));
+    const text = cin.value;
+    if (text === '') {
+      if (!conn.isOpen) {
+        setNotice('尚未連線');
+        return;
+      }
+      submitCompose('', (d) => conn.send(d), (t) => state.term && state.term.paste(t));
+      return;
+    }
+    if (!conn.isOpen) {
+      setNotice('尚未連線，文字已保留在輸入框');
+      return;
+    }
+    copier.fromUser(text, 'send');
+    submitCompose(text, (d) => conn.send(d), (t) => state.term && state.term.paste(t));
     cin.value = '';
     grow();
   };
@@ -664,7 +687,60 @@ function wake() {
   else if (state.bootTimer && !$('app').classList.contains('hidden')) boot();
 }
 
+function renderCopyToast(view) {
+  const el = $('copyToast');
+  if (!view) {
+    el.classList.add('hidden');
+    $('copyToastMsg').textContent = '';
+    $('copyToastBtn').classList.add('hidden');
+    $('copyToastClose').classList.add('hidden');
+    return;
+  }
+  $('copyToastMsg').textContent = view.text;
+  $('copyToastBtn').classList.toggle('hidden', !view.button);
+  $('copyToastClose').classList.toggle('hidden', !view.button);
+  el.classList.remove('hidden');
+}
+
+const copier = new Copier({
+  write: (text) => navigator.clipboard.writeText(text),
+  isVisible: () => document.visibilityState === 'visible',
+  hasFocus: () => document.hasFocus(),
+  render: renderCopyToast,
+});
+
+function setupClipboard() {
+  for (const ev of ['keydown', 'pointerdown', 'pointerup', 'paste']) {
+    document.addEventListener(ev, () => copier.touch(), { capture: true, passive: true });
+  }
+  noFocus($('copyToast'));
+  $('copyToastBtn').addEventListener('click', () => copier.retry());
+  $('copyToastClose').addEventListener('click', () => copier.dismiss());
+
+  let selSource = null;
+  $('term').addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse') selSource = 'term';
+  });
+  $('copyText').addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse') selSource = 'copyText';
+  });
+  document.addEventListener('pointercancel', () => { selSource = null; });
+  document.addEventListener('pointerup', (e) => {
+    if (!selSource) return;
+    const src = selSource;
+    selSource = null;
+    if (e.pointerType !== 'mouse') return;
+    setTimeout(() => {
+      const text = src === 'term'
+        ? (state.term ? state.term.getSelection() : '')
+        : (window.getSelection ? window.getSelection().toString() : '');
+      if (text) copier.fromUser(text, 'select');
+    }, 0);
+  });
+}
+
 setupUi();
+setupClipboard();
 setupKeys();
 setupCompose();
 setupLogin();

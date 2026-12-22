@@ -113,3 +113,11 @@ header .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-ove
 
 #empty { position: absolute; inset: 0; background: var(--bg); z-index: 4; display: flex; flex-direction: column; gap: 12px;
   align-items: center; justify-content: center; color: var(--dim); }
+
+/* clipboard toast: floats inside #termWrap above #copyView, outside layout flow */
+#copyToast { position: absolute; right: 12px; bottom: 12px; z-index: 10; max-width: calc(100% - 24px);
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--panel); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 8px; font-size: 13px; box-shadow: 0 2px 10px rgba(0,0,0,.35); }
+#copyToastMsg { overflow-wrap: anywhere; }
+#copyToastBtn { flex: 0 0 auto; padding: 3px 10px; font-size: 13px; background: var(--accent); color: var(--on-accent); border: 0; }
+#copyToastClose { flex: 0 0 auto; padding: 2px 6px; font-size: 12px; }
